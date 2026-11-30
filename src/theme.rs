@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow,
-    Stroke, TextStyle, Vec2,
+    Stroke, TextStyle, Vec2, epaint::text::FontTweak,
 };
 
 /// Everything the UI's look is made of.
@@ -518,6 +518,12 @@ impl Theme {
                 (None, Some(bytes)) => FontData::from_static(bytes),
                 (None, None) => continue,
             };
+            // Unhinted: at 100% display scaling hinting rounds a 13 pixel
+            // font's lowercase up a whole pixel, so text looks tall and thin.
+            let data = data.tweak(FontTweak {
+                hinting: Some(false),
+                ..FontTweak::default()
+            });
             definitions
                 .font_data
                 .insert(choice.family.clone(), data.into());
