@@ -252,11 +252,9 @@ impl SubcloudMode {
         if let Some(reframe) = self.reframe.take() {
             // A small plot is lost in the height of the whole cloud, so
             // frame just the height of the points loaded around it.
-            let session = &scene.session;
-            let (min, max) = session.octree.bounds();
-            let known = session.octree.known_heights(session.shown);
-            let z_range =
-                lod::z_range_under(&session.octree, &footprint, known).unwrap_or((min.z, max.z));
+            let clouds = scene.clouds.as_ref();
+            let (min, max) = clouds.bounds();
+            let z_range = clouds.z_range_under(&footprint).unwrap_or((min.z, max.z));
             let aspect = area.rect.aspect_ratio();
             match reframe {
                 Reframe::Fit => self.subcloud.frame(&mut self.camera, z_range, aspect),
@@ -275,20 +273,13 @@ impl SubcloudMode {
             export: scene.export_view,
         };
         let lod = scene.settings.lod_for_view(area.pixels_per_point);
-        scene.session.update(scene.renderer, views, &lod);
+        scene.clouds.update(scene.renderer, views, &lod);
         let texture_id = scene.render_main(&area, &self.camera, Some(footprint));
         area.paint(ui, texture_id, scene.image_aspect, scene.theme);
 
         if let Some(frame) = map_frame {
-            let style = scene.map_style(area.pixels_per_point);
-            let texture_id = scene.renderer.render(
-                &mut scene.viewports.map,
-                frame.size_px,
-                self.map.camera(),
-                &style,
-                &scene.session.map_selection.keys,
-                &[],
-            );
+            let texture_id =
+                scene.render_map(frame.size_px, self.map.camera(), area.pixels_per_point);
             self.map
                 .paint(&frame, texture_id, &self.subcloud, scene.theme);
         }

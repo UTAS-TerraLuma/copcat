@@ -26,6 +26,10 @@ enum Commands {
     /// or an empty window to open one from.
     Open {
         source: Option<String>,
+        /// A second COPC file path or URL to compare with the first, in its
+        /// coordinates, once it has opened.
+        #[arg(long, value_name = "SOURCE", requires = "source")]
+        compare: Option<String>,
         #[command(flatten)]
         heights: copcat::HeightSettings,
     },
@@ -60,8 +64,12 @@ fn main() -> ExitCode {
         copcat::integrate::register_on_first_run();
     }
     let result = match command {
-        None => open(None, &copcat::HeightSettings::default()),
-        Some(Commands::Open { source, heights }) => open(source.as_deref(), &heights),
+        None => open(None, None, &copcat::HeightSettings::default()),
+        Some(Commands::Open {
+            source,
+            compare,
+            heights,
+        }) => open(source.as_deref(), compare.as_deref(), &heights),
         Some(Commands::Render(args)) => copcat::render(&args),
         Some(Commands::Update) => update(),
         Some(Commands::Integrate { remove }) => integrate(remove),
@@ -75,13 +83,21 @@ fn main() -> ExitCode {
     }
 }
 
-/// Starts `copcat-viewer`, on `source` if there is one, and returns without
-/// waiting for it.
-fn open(source: Option<&str>, heights: &copcat::HeightSettings) -> Result<(), String> {
+/// Starts `copcat-viewer`, on `source` if there is one (comparing `compare`
+/// with it, if given), and returns without waiting for it.
+fn open(
+    source: Option<&str>,
+    compare: Option<&str>,
+    heights: &copcat::HeightSettings,
+) -> Result<(), String> {
     let viewer = sibling_path("copcat-viewer")?;
     let mut command = Command::new(&viewer);
     if let Some(source) = source {
         command.arg(source);
+    }
+    if let Some(compare) = compare {
+        // `=` so a source can't be read as a flag.
+        command.arg(format!("--compare={compare}"));
     }
     // `=` so a dimension name can't be read as a flag.
     command.arg(format!("--elevation={}", heights.elevation));

@@ -126,6 +126,13 @@ pub(crate) const OPEN_URL_PROMPT: ArgPrompt = ArgPrompt {
     finish: |text| clean_source(text).map(Command::OpenSource),
 };
 
+/// Asks for a COPC URL or path, for [`Command::CompareWithUrl`].
+pub(crate) const COMPARE_URL_PROMPT: ArgPrompt = ArgPrompt {
+    title: "Compare with URL",
+    hint: "COPC URL or file path to compare with the open cloud",
+    finish: |text| clean_source(text).map(Command::CompareSource),
+};
+
 type ProviderFactory = dyn Fn() -> Box<dyn Provider> + Send + Sync;
 
 /// Makes the provider for a sub-list, when its item is chosen.
@@ -184,6 +191,7 @@ impl PaletteItem {
     pub(crate) fn command(command: Command, env: &Env<'_>) -> Self {
         let action = match command {
             Command::OpenUrlDialog => ItemAction::Prompt(OPEN_URL_PROMPT),
+            Command::CompareWithUrl => ItemAction::Prompt(COMPARE_URL_PROMPT),
             _ => ItemAction::Run(command.clone()),
         };
         Self {
@@ -1567,6 +1575,20 @@ mod tests {
             Some(Command::OpenSource(r"C:\data\site 1.copc.laz".to_owned()))
         );
         assert!(!palette.is_open());
+    }
+
+    #[test]
+    fn compare_url_prompt_should_compare_with_what_was_typed() {
+        let mut palette = Palette::default();
+        palette.ask(COMPARE_URL_PROMPT);
+        assert_eq!(palette.breadcrumb().as_deref(), Some("Compare with URL"));
+        type_text(&mut palette, " https://example.com/b.copc.laz ");
+        assert_eq!(
+            enter(&mut palette),
+            Some(Command::CompareSource(
+                "https://example.com/b.copc.laz".to_owned()
+            ))
+        );
     }
 
     #[test]

@@ -65,6 +65,11 @@ pub mod ranges {
     pub const MAX_POINT_SIZE: RangeInclusive<f32> = 2.0..=64.0;
     pub const EDL_STRENGTH: RangeInclusive<f32> = 0.1..=5.0;
     pub const EDL_RADIUS: RangeInclusive<f32> = 1.0..=4.0;
+    /// Difference colouring: how far apart on screen matched points may
+    /// be, in logical pixels.
+    pub const DIFFERENCE_TOLERANCE_PX: RangeInclusive<f32> = 0.0..=8.0;
+    /// Difference colouring: how far apart in depth, in metres.
+    pub const DIFFERENCE_DEPTH: RangeInclusive<f32> = 0.05..=10.0;
     pub const POINT_BUDGET: RangeInclusive<u64> = 500_000..=30_000_000;
     pub const SPACING_PX: RangeInclusive<f32> = 0.5..=20.0;
     /// An image side in pixels. The viewer clamps further to what the GPU
@@ -102,7 +107,19 @@ pub struct DisplayConfig {
     /// Adaptive point sizes: the largest, in logical pixels.
     pub max_point_size: Option<f32>,
     pub edl: EdlConfig,
+    pub difference: DifferenceConfig,
     pub projection: Option<Projection>,
+}
+
+/// The Difference colouring's tolerances.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DifferenceConfig {
+    /// In logical pixels.
+    pub tolerance_px: Option<f32>,
+    /// Whether matched points must also be at about the same depth.
+    pub depth_enabled: Option<bool>,
+    /// In metres.
+    pub depth_tolerance: Option<f32>,
 }
 
 /// Eye-dome lighting.
@@ -134,16 +151,23 @@ pub enum ColorModeName {
     Height,
     Rgb,
     Classification,
+    Difference,
 }
 
 impl ColorModeName {
-    pub const ALL: [Self; 3] = [Self::Height, Self::Rgb, Self::Classification];
+    pub const ALL: [Self; 4] = [
+        Self::Height,
+        Self::Rgb,
+        Self::Classification,
+        Self::Difference,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Height => "height",
             Self::Rgb => "rgb",
             Self::Classification => "classification",
+            Self::Difference => "difference",
         }
     }
 }
@@ -242,6 +266,23 @@ impl Config {
                     enabled: over.display.edl.enabled.or(self.display.edl.enabled),
                     strength: over.display.edl.strength.or(self.display.edl.strength),
                     radius: over.display.edl.radius.or(self.display.edl.radius),
+                },
+                difference: DifferenceConfig {
+                    tolerance_px: over
+                        .display
+                        .difference
+                        .tolerance_px
+                        .or(self.display.difference.tolerance_px),
+                    depth_enabled: over
+                        .display
+                        .difference
+                        .depth_enabled
+                        .or(self.display.difference.depth_enabled),
+                    depth_tolerance: over
+                        .display
+                        .difference
+                        .depth_tolerance
+                        .or(self.display.difference.depth_tolerance),
                 },
                 projection: over.display.projection.or(self.display.projection),
             },

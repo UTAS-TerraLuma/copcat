@@ -19,6 +19,9 @@ pub struct CloudSummary {
     pub bounds_min: [f64; 3],
     pub bounds_max: [f64; 3],
     pub has_rgb: bool,
+    /// What the points' `local` positions are relative to, in the file's
+    /// coordinates.
+    pub origin: [f64; 3],
     /// Octree nodes holding points.
     pub nodes: usize,
     /// Every point in every node, sorted so the order the nodes arrived in
@@ -31,6 +34,8 @@ pub struct CloudSummary {
 pub struct SummaryPoint {
     /// In the file's coordinates.
     pub position: [f64; 3],
+    /// As the viewer draws it: relative to the summary's `origin`.
+    pub local: [f32; 3],
     pub class: u32,
     /// 16-bit RGB, if the file has colour.
     pub rgb: Option<[u16; 3]>,
@@ -50,11 +55,26 @@ impl CloudSummary {
 /// Opens `source` (a path or URL, as the viewer takes) and loads every node,
 /// through the same loader thread, byte sources and decoder as the viewer.
 pub fn read_cloud(source: &str) -> Result<CloudSummary, String> {
-    let loader = Loader::spawn(
+    read_through(Loader::spawn(
         source.to_owned(),
         HeightSettings::default(),
         egui::Context::default(),
-    );
+    ))
+}
+
+/// Like [`read_cloud`], but with positions relative to `origin`, as the
+/// viewer loads a cloud to compare with one whose origin that is.
+pub fn read_cloud_in_frame(source: &str, origin: [f64; 3]) -> Result<CloudSummary, String> {
+    read_through(Loader::spawn_in_frame(
+        source.to_owned(),
+        HeightSettings::default(),
+        egui::Context::default(),
+        origin,
+    ))
+}
+
+/// Every point `loader` loads.
+fn read_through(loader: Loader) -> Result<CloudSummary, String> {
     let OpenedCloud { info, octree } = match loader.recv() {
         Some(Event::Opened(opened)) => *opened,
         Some(Event::Failed(error)) => return Err(error.to_string()),
@@ -75,6 +95,7 @@ pub fn read_cloud(source: &str) -> Result<CloudSummary, String> {
                 for (i, local) in node.points.positions.iter().enumerate() {
                     points.push(SummaryPoint {
                         position: std::array::from_fn(|axis| f64::from(local[axis]) + origin[axis]),
+                        local: *local,
                         class: node.classes[i],
                         rgb: node.colors.as_ref().map(|colors| {
                             let [r, g, b, _] = colors[i];
@@ -97,6 +118,7 @@ pub fn read_cloud(source: &str) -> Result<CloudSummary, String> {
         bounds_min: info.bounds_min,
         bounds_max: info.bounds_max,
         has_rgb: info.has_rgb,
+        origin,
         nodes: keys.len(),
         points,
     })

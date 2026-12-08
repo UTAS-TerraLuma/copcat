@@ -5,30 +5,51 @@ use eframe::egui;
 
 use crate::classification;
 use crate::config::ranges;
-use crate::format::format_count;
+use crate::difference::{Difference, DifferenceColors};
+use crate::format::{file_name, format_count};
 use crate::lod::LodSettings;
 
 use super::widgets::{Fold, NumberField, choice_combo, legend_color, prop_control, prop_row};
+use crate::app::clouds::Clouds;
 use crate::app::commands::{Command, SettingsCommand};
-use crate::app::session::Session;
 use crate::app::settings::{ColorMode, PointSizeMode, ViewSettings};
+use crate::cloud::PerCloud;
 
-/// What the Rendering controls need to know about the open cloud, if one
+/// What the Rendering controls need to know about the open clouds, if one
 /// is open.
-#[derive(Clone, Copy)]
-pub(crate) struct CloudFacts<'a> {
-    /// Whether its points have colours: Colour by RGB is greyed out if not.
+#[derive(Clone)]
+pub(crate) struct CloudFacts {
+    /// Whether any cloud's points have colours: Colour by RGB is greyed out
+    /// if not.
     pub(crate) has_rgb: bool,
-    /// The classes seen so far, for Colour by classification's legend.
-    pub(crate) classes_seen: &'a [bool; 256],
+    /// The classes seen so far in either cloud, for Colour by
+    /// classification's legend.
+    pub(crate) classes_seen: [bool; 256],
+    /// The file names of A and B, once a second cloud is open to compare.
+    pub(crate) names: Option<PerCloud<String>>,
+    /// Whether both clouds are shown, so Colour by difference has
+    /// something to compare.
+    pub(crate) comparing: bool,
 }
 
-impl<'a> CloudFacts<'a> {
-    pub(crate) fn of(session: &'a Session) -> Self {
-        Self {
-            has_rgb: session.info.has_rgb,
-            classes_seen: &session.classes_seen,
+impl CloudFacts {
+    pub(crate) fn of(clouds: Clouds<'_>) -> Self {
+        let mut facts = Self {
+            has_rgb: false,
+            classes_seen: [false; 256],
+            names: clouds.b.map(|b| PerCloud {
+                a: file_name(&clouds.a.info.source).to_owned(),
+                b: file_name(&b.info.source).to_owned(),
+            }),
+            comparing: clouds.comparing(),
+        };
+        for session in clouds.all() {
+            facts.has_rgb |= session.info.has_rgb;
+            for (seen, seen_here) in facts.classes_seen.iter_mut().zip(&session.classes_seen) {
+                *seen |= seen_here;
+            }
         }
+        facts
     }
 }
 
@@ -38,27 +59,47 @@ fn number_row(ui: &mut egui::Ui, field: NumberField<'_>) -> egui::Response {
     prop_row(ui, name, |ui| ui.add(field))
 }
 
+/// What Colour by difference does, for its tooltips.
+const DIFFERENCE_HINT: &str = "Colours points by whether both clouds have them or only one \
+    does. It compares what's drawn on screen: a point counts as in both when the other cloud \
+    draws a point within the tolerance in this view. So it depends on the view, the point \
+    size and how much detail has loaded; it isn't a distance between the clouds in 3D.";
+
 /// The Rendering controls: in the Rendering section for the open cloud,
 /// and in the settings window, where `cloud` may be `None`. Colour mode and
 /// eye-dome lighting ask for commands; the other controls change `settings`
-/// directly.
+/// directly. The difference legend uses `difference_colors`.
 pub(crate) fn rendering_ui(
     ui: &mut egui::Ui,
     settings: &mut ViewSettings,
-    cloud: Option<CloudFacts<'_>>,
+    cloud: Option<&CloudFacts>,
+    difference_colors: DifferenceColors,
     commands: &mut Vec<Command>,
 ) {
     prop_row(ui, "Colour", |ui| {
         choice_combo(ui, "color_mode", settings.color_mode.label(), |ui| {
             for mode in ColorMode::ALL {
                 // With no cloud open, any mode can be the default.
-                let available = mode != ColorMode::Rgb || cloud.is_none_or(|cloud| cloud.has_rgb);
-                let option = ui
+                let (available, why_not) = match mode {
+                    ColorMode::Rgb => (
+                        cloud.is_none_or(|cloud| cloud.has_rgb),
+                        "This file has no colour",
+                    ),
+                    ColorMode::Difference => (
+                        cloud.is_none_or(|cloud| cloud.comparing),
+                        nothing_to_compare(cloud),
+                    ),
+                    ColorMode::Height | ColorMode::Classification => (true, ""),
+                };
+                let mut option = ui
                     .add_enabled(
                         available,
                         egui::Button::selectable(settings.color_mode == mode, mode.label()),
                     )
-                    .on_disabled_hover_text("This file has no colour");
+                    .on_disabled_hover_text(why_not);
+                if mode == ColorMode::Difference {
+                    option = option.on_hover_text(DIFFERENCE_HINT);
+                }
                 if option.clicked() {
                     commands.push(Command::SetColorMode(mode));
                 }
@@ -68,7 +109,10 @@ pub(crate) fn rendering_ui(
     if settings.color_mode == ColorMode::Classification
         && let Some(cloud) = cloud
     {
-        class_legend_ui(ui, cloud.classes_seen);
+        class_legend_ui(ui, &cloud.classes_seen);
+    }
+    if settings.color_mode == ColorMode::Difference {
+        difference_ui(ui, settings, cloud, difference_colors);
     }
     point_size_ui(ui, settings);
 
@@ -246,6 +290,102 @@ fn parse_count(text: &str) -> Option<f64> {
     };
     let value = number.parse::<f64>().ok()? * scale;
     value.is_finite().then_some(value.round())
+}
+
+/// Why there's nothing to colour by difference: no second cloud, or one of
+/// them hidden.
+fn nothing_to_compare(cloud: Option<&CloudFacts>) -> &'static str {
+    match cloud {
+        Some(cloud) if cloud.names.is_some() => {
+            "Show both layers to compare them. Until then, points are coloured by height."
+        }
+        _ => {
+            "Open a second cloud to compare with (File > Compare with file…). Until then, \
+             points are coloured by height."
+        }
+    }
+}
+
+/// Colour by difference's tolerances, and a legend, or why there's nothing
+/// to compare, under the Colour drop-down.
+fn difference_ui(
+    ui: &mut egui::Ui,
+    settings: &mut ViewSettings,
+    cloud: Option<&CloudFacts>,
+    colors: DifferenceColors,
+) {
+    match cloud {
+        Some(cloud) if !cloud.comparing => {
+            prop_control(ui, "difference_none", |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(nothing_to_compare(Some(cloud))).weak())
+                        .wrap(),
+                );
+            });
+        }
+        _ => difference_legend_ui(ui, cloud, colors),
+    }
+    let difference = &mut settings.difference;
+    number_row(
+        ui,
+        NumberField::new(
+            &mut difference.tolerance_px,
+            ranges::DIFFERENCE_TOLERANCE_PX,
+            "Tolerance (px)",
+        )
+        .step(0.5)
+        .precision(0.1),
+    )
+    .on_hover_text(
+        "How far apart on screen the two clouds' points may be and still count as in both. \
+         0 means the same pixel.",
+    );
+    prop_control(ui, "difference_depth_enabled", |ui| {
+        ui.checkbox(&mut difference.depth_enabled, "Match depth")
+            .on_hover_text(
+                "Also require the other cloud's point to be about as far away. Without this, \
+                 a point counts as in both even when the other cloud's is far behind it, such \
+                 as the ground under a tree that's gone.",
+            )
+    });
+    if difference.depth_enabled {
+        number_row(
+            ui,
+            NumberField::new(
+                &mut difference.depth_tolerance,
+                ranges::DIFFERENCE_DEPTH,
+                "Depth (m)",
+            )
+            .step(0.1)
+            .precision(0.01)
+            .logarithmic(),
+        )
+        .on_hover_text("How much nearer or further the other cloud's point may be, in metres");
+    }
+}
+
+/// A swatch and name for each kind of point Colour by difference shows.
+fn difference_legend_ui(ui: &mut egui::Ui, cloud: Option<&CloudFacts>, colors: DifferenceColors) {
+    let names = cloud.and_then(|cloud| cloud.names.as_ref());
+    let only_in = |slot: &str, name: Option<&String>| match name {
+        Some(name) => format!("Only in {slot} ({name})"),
+        None => format!("Only in {slot}"),
+    };
+    let rows = [
+        (Difference::Both, "Both".to_owned()),
+        (Difference::AOnly, only_in("A", names.map(|names| &names.a))),
+        (Difference::BOnly, only_in("B", names.map(|names| &names.b))),
+    ];
+    prop_control(ui, "difference_legend", |ui| {
+        for (kind, label) in rows {
+            let [r, g, b] = colors.of(kind);
+            ui.horizontal(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(r, g, b), "■");
+                ui.add(egui::Label::new(label).truncate())
+                    .on_hover_text(DIFFERENCE_HINT);
+            });
+        }
+    });
 }
 
 /// A swatch and name for each class seen so far, in the control column

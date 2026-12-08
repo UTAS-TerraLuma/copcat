@@ -11,9 +11,15 @@ use super::commands::{Command, Keymap, SettingsCommand};
 const FILE_FILTER: (&str, &[&str]) = ("COPC point cloud (*.copc.laz)", &["laz"]);
 
 /// The menu bar along the top of the window: File, for `.copcat` files
-/// still to come and the settings; Open, which opens a file or URL or
-/// browses the data sources; and View, which shows the command palette.
-pub(crate) fn menu_bar(ui: &mut egui::Ui, keymap: &Keymap, commands: &mut Vec<Command>) {
+/// still to come, comparing a second cloud and the settings; Open, which
+/// opens a file or URL or browses the data sources; and View, which shows
+/// the command palette. Items `can_run` says can't run are greyed out.
+pub(crate) fn menu_bar(
+    ui: &mut egui::Ui,
+    keymap: &Keymap,
+    can_run: impl Fn(&Command) -> bool,
+    commands: &mut Vec<Command>,
+) {
     egui::MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
             let later = "Coming later: a .copcat file will keep a view, the cloud and its \
@@ -21,6 +27,35 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, keymap: &Keymap, commands: &mut Vec<Co
             for title in ["Open .copcat file…", "Save .copcat file…"] {
                 ui.add_enabled(false, egui::Button::new(title))
                     .on_disabled_hover_text(later);
+            }
+            ui.separator();
+            let compare = [
+                (
+                    Command::CompareWithFile,
+                    "Open a second COPC file over this one, to show either or both",
+                ),
+                (
+                    Command::CompareWithUrl,
+                    "Paste the URL or path of a second COPC file to open over this one",
+                ),
+                (
+                    Command::CloseComparison,
+                    "Close the second cloud, leaving the first",
+                ),
+            ];
+            for (command, hover) in compare {
+                let enabled = can_run(&command);
+                if ui
+                    .add_enabled_ui(enabled, |ui| {
+                        titled_button(ui, keymap, command.title(), &command)
+                    })
+                    .inner
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    commands.push(command);
+                    ui.close();
+                }
             }
             ui.separator();
             let settings = [

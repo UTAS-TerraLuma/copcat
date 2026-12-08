@@ -46,6 +46,69 @@ fn assert_matches_fixture(cloud: &copcat::CloudSummary) {
 }
 
 #[test]
+fn fixture_b_should_share_the_fixtures_points_at_the_same_positions_in_its_frame() {
+    use common::expected_b;
+    use std::collections::HashMap;
+
+    let a = copcat::read_cloud(common::fixture().to_str().unwrap()).unwrap();
+    let b = copcat::read_cloud_in_frame(common::fixture_b().to_str().unwrap(), a.origin).unwrap();
+    assert_eq!(b.origin, a.origin);
+    assert_eq!(b.header_points, expected_b::POINTS);
+    assert_eq!(b.points.len() as u64, expected_b::POINTS);
+    assert_eq!((b.bounds_min, b.bounds_max), (a.bounds_min, a.bounds_max));
+    let classes: Vec<(u32, usize)> = b.class_counts().into_iter().collect();
+    assert_eq!(classes, expected_b::CLASSES);
+
+    // Each point by its exact local position (as drawn), class and colour.
+    let count = |cloud: &copcat::CloudSummary| {
+        let mut counts: HashMap<_, usize> = HashMap::new();
+        for p in &cloud.points {
+            *counts
+                .entry((p.local.map(f32::to_bits), p.class, p.rgb))
+                .or_default() += 1;
+        }
+        counts
+    };
+    type Counts = HashMap<([u32; 3], u32, Option<[u16; 3]>), usize>;
+    let (in_a, in_b) = (count(&a), count(&b));
+    // The points one has that the other doesn't, in metres from the
+    // south-west corner.
+    let only = |this: &Counts, other: &Counts| {
+        let mut only = Vec::new();
+        for (key, n) in this {
+            let extra = n.saturating_sub(other.get(key).copied().unwrap_or(0));
+            let (local, class, _) = key;
+            let local: [f32; 3] = local.map(f32::from_bits);
+            let corner: Vec<f64> = (0..2)
+                .map(|axis| f64::from(local[axis]) + a.origin[axis] - expected::BOUNDS_MIN[axis])
+                .collect();
+            only.extend(std::iter::repeat_n(([corner[0], corner[1]], *class), extra));
+        }
+        only
+    };
+    let only_a = only(&in_a, &in_b);
+    let only_b = only(&in_b, &in_a);
+    assert_eq!(only_a.len(), expected_b::ONLY_IN_A);
+    assert_eq!(only_b.len(), expected_b::ONLY_IN_B);
+    let [tree_x, tree_y] = expected_b::REMOVED_TREE;
+    for ([x, y], class) in &only_a {
+        let distance = (x - tree_x).hypot(y - tree_y);
+        assert!(
+            *class == 5 && distance <= expected_b::REMOVED_TREE_RADIUS,
+            "a point only in A at {x}, {y} (class {class}) isn't the removed tree's"
+        );
+    }
+    let [[x0, y0], [x1, y1]] = expected_b::SHED;
+    for ([x, y], class) in &only_b {
+        let inside = (x0 - 0.01..=x1 + 0.01).contains(x) && (y0 - 0.01..=y1 + 0.01).contains(y);
+        assert!(
+            *class == 6 && inside,
+            "a point only in B at {x}, {y} (class {class}) isn't the shed's"
+        );
+    }
+}
+
+#[test]
 fn fixture_should_open_from_a_file() {
     let cloud = copcat::read_cloud(common::fixture().to_str().unwrap()).unwrap();
     assert_matches_fixture(&cloud);

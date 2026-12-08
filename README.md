@@ -92,6 +92,55 @@ Two keyboard shortcuts get you everywhere else:
 In either, Up and Down move through the list, Enter chooses, and Esc goes back a level
 or closes. See [docs/commands.md](docs/commands.md) for every command.
 
+## Comparing two clouds
+
+With a cloud open, **File > Compare with file…** or **Compare with URL…** opens a
+second one over it, in the first one's coordinates, so the two must already be
+aligned (the same coordinate system). A **Layers** section then lists both, as A and
+B, each with a checkbox to show or hide it, and an X that closes B. Every view draws
+the clouds shown, sharing the point budget between them. Copcat warns if the two
+don't overlap at all. From the command line:
+
+```sh
+copcat open before.copc.laz --compare after.copc.laz
+```
+
+### Colouring by difference
+
+With both layers shown, **Colour: Difference** under **Rendering** colours every
+point by whether both clouds have it: grey where both draw a point, vermilion
+(orange) where only A does and sky blue where only B does. A legend under it names
+the files. In the light theme the grey is darker and the blue deeper.
+
+It compares what's drawn on screen, not the clouds in 3D. Each cloud is drawn on its
+own, and the point you see at a pixel counts as in both when the other cloud draws a
+point within **Tolerance (px)** of it (2 pixels by default; 0 means the same pixel).
+With **Match depth** ticked, as it is by default, that point must also be within
+**Depth (m)** of it along the view direction (0.5 m by default), so a tree that's
+gone shows only in A. Untick it and anything in front of the other cloud's points
+matches them: the tree counts as in both where the ground shows behind it in the
+other cloud.
+
+So what it shows depends on the view, the point size and how much detail has loaded:
+two clouds with the same points can still differ at the edges of objects while
+detail streams in, or where the files' octrees give the same point a different
+adaptive size. It's a quick look at what's been added or removed, not a distance
+between the clouds; measure that with a tool such as CloudCompare's cloud-to-cloud
+distance.
+
+With only one layer shown, or no second cloud, Difference colours by height. The
+subcloud map follows it, with its own point size. `copcat render` does the same with
+`--compare`:
+
+```sh
+copcat render before.copc.laz --compare after.copc.laz -o changes.png \
+  --color difference --difference-tolerance 2 --difference-depth 0.5
+```
+
+`--difference-tolerance` is in physical pixels, and leaving out `--difference-depth`
+matches any depth. **Copy as command** writes `--compare` while B is shown with A;
+it's greyed out while A is hidden, since the command always draws A.
+
 ## Elevation and height above ground
 
 A cloud can hold two heights: elevation, and height above ground (a normalised
@@ -173,7 +222,7 @@ Every key, with its default:
 {
   "theme": "graphite-dark",         // or "graphite-light"
   "display": {
-    "colorMode": "rgb",             // "height", "rgb" or "classification"
+    "colorMode": "rgb",             // "height", "rgb", "classification" or "difference"
     "pointSizeMode": "fixed",       // or "adaptive"; see below
     "fill": 1.5,                    // adaptive: size per point spacing, 0.5 to 4
     "minPointSize": 1.0,            // adaptive: smallest, 0.5 to 8 (logical pixels)
@@ -183,6 +232,11 @@ Every key, with its default:
       "enabled": true,
       "strength": 1.0,              // 0.1 to 5
       "radius": 1.4                 // 1 to 4 (pixels)
+    },
+    "difference": {                 // colouring two clouds by where they differ
+      "tolerancePx": 2.0,           // 0 to 8 (logical pixels)
+      "depthEnabled": true,         // also match by depth
+      "depthTolerance": 0.5         // 0.05 to 10 (metres)
     },
     "projection": "perspective"     // or "orthographic"
   },
@@ -229,6 +283,9 @@ the subcloud tools and the views from each side). The commands are:
 | `file.open` | Open file… | |
 | `file.open_url` | Open URL… | |
 | `sources.list` | Browse STAC sources… | |
+| `compare.open`, `compare.open_url` | Compare with file…, Compare with URL… | |
+| `compare.close` | Close comparison | |
+| `layers.toggle_a`, `layers.toggle_b` | Show or hide cloud A or B | |
 | `mode.explore`, `mode.subcloud` | Explore or Subcloud mode | |
 | `subcloud.tool_line`, `subcloud.tool_circle`, `subcloud.tool_square` | Draw a line, circle or square subcloud | |
 | `subcloud.cancel_tool` | Cancel the subcloud tool | Esc while a tool is picked |
@@ -242,7 +299,7 @@ the subcloud tools and the views from each side). The commands are:
 | `view.retry_failed_nodes` | Retry failed nodes | |
 | `view.toggle_diagnostics` | Toggle diagnostics | Ctrl+Shift+D |
 | `display.toggle_edl` | Toggle eye-dome lighting | |
-| `display.color_height`, `display.color_rgb`, `display.color_class` | Colour by height, RGB, classification | |
+| `display.color_height`, `display.color_rgb`, `display.color_class`, `display.color_difference` | Colour by height, RGB, classification, difference between the clouds | |
 | `export.save_image` | Save image… | Ctrl+S |
 | `export.copy_command` | Copy render command | |
 | `settings.open` | Settings… (the Settings window) | |

@@ -18,7 +18,7 @@ use super::panels::{NumberField, prop_control, prop_row};
 use super::scene::point_style;
 use super::session::Session;
 use super::settings::{ColorMode, ExportSettings, PointSizeMode, ViewSettings};
-use super::{LoadState, Mode, ViewerApp};
+use super::{LoadState, Mode, ViewerApp, clouds_mut};
 
 /// The image being saved. Its size is in [`ExportSettings`].
 #[derive(Default)]
@@ -96,11 +96,14 @@ impl ViewerApp {
         let size = self.settings.export.size;
         let view_size_px = self.view_size_px;
         let camera = framed_camera(self.active_camera(), view_size_px, size);
-        let LoadState::Open(session) = &self.state else {
+        let Some(clouds) = self.clouds() else {
             return;
         };
+        // Only what's on screen: B if it's shown with A.
+        let compare = clouds.b.filter(|_| clouds.visible.b);
         let args = render_args(
-            session,
+            clouds.a,
+            compare,
             &self.settings.view,
             &self.heights,
             &camera,
@@ -120,28 +123,28 @@ impl ViewerApp {
     }
 
     /// Renders the image being saved once its nodes have loaded, and
-    /// reports when the PNG has been written.
+    /// reports when the PNG has been written. It shows the clouds shown.
     pub(crate) fn finish_export(&mut self, ctx: &egui::Context) {
         let export = &mut self.export;
-        if let LoadState::Open(session) = &mut self.state
-            && let Some((done, total)) = session.export_progress(&self.renderer)
+        if let Some(mut clouds) = clouds_mut(&mut self.state, &mut self.compare, self.visible)
+            && let Some((done, total)) = clouds.as_ref().export_progress(&self.renderer)
             && done == total
             && let Some(job) = export.job.take()
         {
             let style = point_style(
                 &self.settings.view,
-                session,
+                clouds.as_ref(),
                 job.pixels_per_point,
                 job.clip,
                 &self.theme,
             );
-            let keys = session.export_selection.take().unwrap_or_default().keys;
+            let ids = clouds.take_export_ids();
             // Its own viewport, dropped afterwards, so the big target doesn't
             // stay in GPU memory.
             let mut viewport = self.renderer.create_viewport();
             match self
                 .renderer
-                .capture(&mut viewport, job.size, &job.camera, &style, &keys)
+                .capture(&mut viewport, job.size, &job.camera, &style, &ids)
             {
                 Ok(image) => {
                     let path = job.path;
@@ -176,6 +179,9 @@ pub(crate) struct ExportContext {
     /// Nodes loaded of those the image needs, while one is waiting.
     pub(crate) progress: Option<(usize, usize)>,
     pub(crate) in_subcloud: bool,
+    /// Whether Copy as command can write a command for what's shown: not
+    /// while A is hidden, since the command always draws it.
+    pub(crate) can_copy: bool,
 }
 
 /// The Save image section's contents. Its buttons ask for commands.
@@ -238,8 +244,14 @@ pub(crate) fn export_ui(
             "Copy a command that renders this view from the command line"
         };
         if ui
-            .add(egui::Button::new("Copy as command").min_size(full_width(ui)))
+            .add_enabled(
+                context.can_copy,
+                egui::Button::new("Copy as command").min_size(full_width(ui)),
+            )
             .on_hover_text(copy_hint)
+            .on_disabled_hover_text(
+                "The command always draws cloud A: show it to copy a command for this view",
+            )
             .clicked()
         {
             commands.push(Command::CopyCommandLine);
@@ -294,9 +306,11 @@ pub(crate) fn framed_camera(
     framed
 }
 
-/// `copcat render` arguments for `camera`'s view with these settings.
+/// `copcat render` arguments for `camera`'s view of `session`, and of
+/// `compare` drawn with it, with these settings.
 pub(crate) fn render_args(
     session: &Session,
+    compare: Option<&Session>,
     settings: &ViewSettings,
     heights: &HeightSettings,
     camera: &OrbitCamera,
@@ -306,6 +320,7 @@ pub(crate) fn render_args(
     let [width, height] = size;
     RenderArgs {
         source: session.info.source.clone(),
+        compare: compare.map(|compare| compare.info.source.clone()),
         output: PathBuf::from("copcat.png"),
         width,
         height,
@@ -315,7 +330,15 @@ pub(crate) fn render_args(
                 ColorMode::Rgb => ColorArg::Rgb,
                 ColorMode::Height => ColorArg::Height,
                 ColorMode::Classification => ColorArg::Classification,
+                // As the view falls back with nothing to compare.
+                ColorMode::Difference if compare.is_none() => ColorArg::Height,
+                ColorMode::Difference => ColorArg::Difference,
             },
+            difference_tolerance: settings.difference.tolerance_px * pixels_per_point,
+            difference_depth: settings
+                .difference
+                .depth_enabled
+                .then_some(settings.difference.depth_tolerance),
             z: Some(session.shown),
             point_size_mode: Some(match settings.point_size_mode {
                 PointSizeMode::Adaptive => PointSizeArg::Adaptive,

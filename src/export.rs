@@ -12,6 +12,8 @@ use eframe::egui;
 use eframe::egui_wgpu::wgpu;
 
 use crate::camera::{OrbitCamera, Projection, ViewPreset};
+use crate::cloud::{CloudInfo, CloudSlot, NodeId, PerCloud};
+use crate::difference::DifferenceStyle;
 use crate::format::format_count;
 use crate::heights::{HeightKind, HeightSettings, HeightSource, SourceSetting};
 use crate::loader::{Event, Loader, OpenedCloud};
@@ -28,6 +30,11 @@ use crate::theme::Theme;
 pub struct RenderArgs {
     /// A COPC file path or URL.
     pub source: String,
+    /// A second COPC file path or URL to draw with the first, in its
+    /// coordinates, as the viewer's comparison does. The camera still frames
+    /// the first.
+    #[arg(long, value_name = "SOURCE")]
+    pub compare: Option<String>,
     /// Where to save the PNG.
     #[arg(short, long)]
     pub output: PathBuf,
@@ -83,10 +90,22 @@ pub struct CameraArgs {
 #[derive(Args, Debug)]
 #[command(next_help_heading = "Style")]
 pub struct StyleArgs {
-    /// Colour by the file's RGB (if it has any, else height), by height or by
-    /// LAS classification.
+    /// Colour by the file's RGB (if it has any, else height), by height, by
+    /// LAS classification, or, with --compare, by where the two clouds
+    /// differ on screen: grey where both draw a point, orange where only
+    /// the first does and blue where only the second does.
     #[arg(long, value_enum, default_value_t = ColorArg::Rgb)]
     pub color: ColorArg,
+    /// With --color difference: how far apart on screen, in pixels, the two
+    /// clouds' points may be and still count as both.
+    #[arg(long, value_name = "PIXELS", default_value_t = 2.0)]
+    pub difference_tolerance: f32,
+    /// With --color difference: also require matched points to be within
+    /// this many metres of each other along the view direction. Without it,
+    /// any point within --difference-tolerance pixels counts, even one far
+    /// behind.
+    #[arg(long, value_name = "METRES")]
+    pub difference_depth: Option<f32>,
     /// Which height to draw points at. Defaults to the one in Z. --target's
     /// Z is in this height too.
     #[arg(long, value_enum)]
@@ -152,6 +171,7 @@ pub enum ColorArg {
     Rgb,
     Height,
     Classification,
+    Difference,
 }
 
 impl From<ViewArg> for ViewPreset {
@@ -270,24 +290,45 @@ impl StyleArgs {
         })
     }
 
-    fn point_style(&self, has_rgb: bool, rgb_is_16_bit: bool, height: HeightKind) -> PointStyle {
+    /// How to colour a cloud with or without RGB (in 16 bits or 8).
+    fn point_color(&self, has_rgb: bool, rgb_is_16_bit: bool) -> PointColor {
+        match self.color {
+            ColorArg::Rgb if has_rgb => PointColor::rgb(rgb_is_16_bit),
+            ColorArg::Classification => PointColor::Classification,
+            _ => PointColor::Height,
+        }
+    }
+
+    /// The point style for clouds coloured `color`, drawn at `height`.
+    /// `comparing` says whether there are two clouds to colour by
+    /// difference.
+    fn point_style(
+        &self,
+        color: PerCloud<PointColor>,
+        height: PerCloud<HeightKind>,
+        comparing: bool,
+    ) -> PointStyle {
+        // The same as the viewer's default theme, so a copied command
+        // renders what was on screen.
+        let theme = Theme::default();
         PointStyle {
             size_px: self.point_size.unwrap_or(DEFAULT_FIXED_POINT_PX),
             adaptive: self.adaptive_size(),
-            color: match self.color {
-                ColorArg::Rgb if has_rgb => PointColor::rgb(rgb_is_16_bit),
-                ColorArg::Classification => PointColor::Classification,
-                _ => PointColor::Height,
-            },
+            color,
             height,
             edl: (!self.no_edl).then_some(EdlSettings {
                 strength: self.edl_strength,
                 radius_px: self.edl_radius,
             }),
             clip: None,
-            // The same as the viewer's default theme, so a copied command
-            // renders what was on screen.
-            background: Theme::default().viewport_background(),
+            background: theme.viewport_background(),
+            difference: (comparing && self.color == ColorArg::Difference).then(|| {
+                DifferenceStyle {
+                    tolerance_px: self.difference_tolerance.max(0.0),
+                    depth_tolerance: self.difference_depth,
+                    colors: theme.difference_colors(),
+                }
+            }),
         }
     }
 }
@@ -296,12 +337,14 @@ impl RenderArgs {
     /// A `copcat render` command that renders the same image.
     pub fn command_line(&self) -> String {
         let quote = |text: &str| format!("\"{text}\"");
-        let mut parts = vec![
-            "copcat render".to_owned(),
-            quote(&self.source),
+        let mut parts = vec!["copcat render".to_owned(), quote(&self.source)];
+        if let Some(compare) = &self.compare {
+            parts.push(format!("--compare {}", quote(compare)));
+        }
+        parts.extend([
             format!("-o {}", quote(&self.output.to_string_lossy())),
             format!("--width {} --height {}", self.width, self.height),
-        ];
+        ]);
         let camera = &self.camera;
         if let Some(view) = camera.view {
             parts.push(format!("--view {}", value_name(view)));
@@ -336,6 +379,15 @@ impl RenderArgs {
             parts.push(format!("--z {}", value_name(z)));
         }
         parts.push(format!("--color {}", value_name(style.color)));
+        if style.color == ColorArg::Difference {
+            parts.push(format!(
+                "--difference-tolerance {:.2}",
+                style.difference_tolerance
+            ));
+            if let Some(depth) = style.difference_depth {
+                parts.push(format!("--difference-depth {depth:.3}"));
+            }
+        }
         let mode = style.size_mode();
         parts.push(format!("--point-size-mode {}", value_name(mode)));
         match mode {
@@ -384,9 +436,24 @@ fn parse_xyz(text: &str) -> Result<[f64; 3], String> {
         .map_err(|_| "expected three numbers like 512000.5,5403000,120".to_owned())
 }
 
-/// Opens `args.source`, loads the nodes its view needs at full detail, and
-/// saves the image. Blocks until it's written.
+impl RenderArgs {
+    /// Problems with the arguments that clap can't see.
+    fn check(&self) -> Result<(), String> {
+        if self.style.color == ColorArg::Difference && self.compare.is_none() {
+            return Err(
+                "--color difference needs a second cloud to compare with: add --compare <SOURCE>"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Opens `args.source` (and `args.compare`, in its coordinates), loads the
+/// nodes its view needs at full detail, and saves the image. Blocks until
+/// it's written.
 pub fn render(args: &RenderArgs) -> Result<(), String> {
+    args.check()?;
     let size = [args.width, args.height];
     let (device, queue) = create_device()?;
     let mut renderer = PointRenderer::headless(device, queue);
@@ -401,96 +468,185 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
         args.heights.clone(),
         egui::Context::default(),
     );
-    let OpenedCloud { info, mut octree } = match loader.recv() {
-        Some(Event::Opened(opened)) => *opened,
-        Some(Event::Failed(error)) => return Err(error.to_string()),
-        Some(_) => return Err("the loader sent nodes before opening the file".to_owned()),
-        None => return Err("the loader thread crashed".to_owned()),
-    };
-    let height = args.style.z.unwrap_or_else(|| info.default_height());
-    let shown_is_z = match &info.heights[height] {
-        Some(source) => *source == HeightSource::Z,
-        None => return Err(format!("the file has no {}", height.label().to_lowercase())),
-    };
-    let mut nodes = NodeLoader {
-        loader,
-        renderer: &mut renderer,
-        octree: &mut octree,
-        done: HashSet::new(),
-        failed: 0,
-        rgb_is_16_bit: false,
-    };
-    if !shown_is_z {
-        // Node bounds come from the heights of nodes loaded so far, so start
-        // with the root to know where the cloud is.
-        nodes.octree.show_heights(Some(height));
-        nodes.load(&[VoxelKey::ROOT])?;
+    let mut a = CloudLoader::open(loader, CloudSlot::A)?;
+    let height = args.style.z.unwrap_or_else(|| a.info.default_height());
+    if a.info.heights[height].is_none() {
+        return Err(format!("the file has no {}", height.label().to_lowercase()));
     }
-
-    let camera = args.camera.camera(nodes.octree.bounds(), info.origin);
-    let view = lod::View::new(&camera, size);
-    // Loading nodes can refine the bounds of their children (when the
-    // height isn't Z), which can change the selection, so select again
-    // until every node it picks is loaded.
-    let selection = loop {
-        let selection = lod::select_nodes(nodes.octree, &view, &args.style.lod());
-        let missing: Vec<VoxelKey> = selection
-            .keys
-            .iter()
-            .filter(|key| !nodes.done.contains(key))
-            .copied()
-            .collect();
-        if missing.is_empty() {
-            break selection;
+    let mut b = match &args.compare {
+        Some(source) => {
+            let loader = Loader::spawn_in_frame(
+                source.clone(),
+                args.heights.clone(),
+                egui::Context::default(),
+                a.info.origin,
+            );
+            Some(CloudLoader::open(loader, CloudSlot::B)?)
         }
-        eprintln!(
-            "Loading {} nodes ({} points selected)",
-            missing.len(),
-            format_count(selection.points)
-        );
-        nodes.load(&missing)?;
+        None => None,
     };
-    if nodes.failed > 0 {
-        eprintln!(
-            "copcat: {} nodes failed to load, so the image is missing their points",
-            nodes.failed
-        );
+    a.show(height, &mut renderer)?;
+    if let Some(b) = &mut b {
+        // As the viewer does: B at A's height if it has it.
+        let height = if b.info.heights[height].is_some() {
+            height
+        } else {
+            b.info.default_height()
+        };
+        b.show(height, &mut renderer)?;
     }
-    let rgb_is_16_bit = nodes.rgb_is_16_bit;
-    // Everything's loaded, so the loader thread can stop.
-    drop(nodes);
-    let (min, max) = octree.bounds();
-    renderer.set_z_range([min.z, max.z]);
-    renderer.set_octree_shape(octree.shape());
 
-    let style = args.style.point_style(info.has_rgb, rgb_is_16_bit, height);
+    let camera = args.camera.camera(a.octree.bounds(), a.info.origin);
+    let view = lod::View::new(&camera, size);
+    let clouds: Vec<&mut CloudLoader> = std::iter::once(&mut a).chain(b.as_mut()).collect();
+    let lod = args.style.lod().shared_by(clouds.len());
+    let mut ids = Vec::new();
+    let mut points = 0;
+    for cloud in clouds {
+        let selection = cloud.load_view(&view, &lod, &mut renderer)?;
+        if cloud.failed > 0 {
+            eprintln!(
+                "copcat: {} nodes failed to load, so the image is missing their points",
+                cloud.failed
+            );
+        }
+        ids.extend(
+            selection
+                .keys
+                .iter()
+                .map(|key| NodeId::new(cloud.slot, *key)),
+        );
+        points += selection.points;
+    }
+    let bounds: Vec<(glam::Vec3, glam::Vec3)> = std::iter::once(&a)
+        .chain(b.as_ref())
+        .map(|cloud| cloud.octree.bounds())
+        .collect();
+    let z_min = bounds
+        .iter()
+        .map(|(min, _)| min.z)
+        .fold(f32::INFINITY, f32::min);
+    let z_max = bounds
+        .iter()
+        .map(|(_, max)| max.z)
+        .fold(f32::NEG_INFINITY, f32::max);
+    renderer.set_z_range([z_min, z_max]);
+
+    let a_color = a.point_color(&args.style);
+    let style = args.style.point_style(
+        PerCloud {
+            a: a_color,
+            b: b.as_ref().map_or(a_color, |b| b.point_color(&args.style)),
+        },
+        PerCloud {
+            a: a.height,
+            b: b.as_ref().map_or(a.height, |b| b.height),
+        },
+        b.is_some(),
+    );
+    // Everything's loaded, so the loader threads can stop.
+    drop((a, b));
     let mut viewport = renderer.create_viewport();
-    let image = renderer.capture(&mut viewport, size, &camera, &style, &selection.keys)?;
+    let image = renderer.capture(&mut viewport, size, &camera, &style, &ids)?;
     write_png(&args.output, &image)?;
     println!(
         "Saved {} ({} × {}, {} points)",
         args.output.display(),
         image.width,
         image.height,
-        format_count(selection.points)
+        format_count(points)
     );
     Ok(())
 }
 
-/// Loads nodes for `render` onto the GPU, waiting for each batch.
-struct NodeLoader<'a> {
+/// One cloud for `render`: its loader, and the nodes it has put on the GPU,
+/// waiting for each batch.
+struct CloudLoader {
     loader: Loader,
-    renderer: &'a mut PointRenderer,
-    octree: &'a mut Octree,
+    slot: CloudSlot,
+    info: CloudInfo,
+    octree: Octree,
+    /// The height it's drawn at.
+    height: HeightKind,
     /// Nodes loaded or failed, so they're not asked for again.
     done: HashSet<VoxelKey>,
     failed: usize,
     rgb_is_16_bit: bool,
 }
 
-impl NodeLoader<'_> {
+impl CloudLoader {
+    /// Waits for `loader` to open its cloud, to draw in `slot`.
+    fn open(loader: Loader, slot: CloudSlot) -> Result<Self, String> {
+        let OpenedCloud { info, octree } = match loader.recv() {
+            Some(Event::Opened(opened)) => *opened,
+            Some(Event::Failed(error)) => return Err(error.to_string()),
+            Some(_) => return Err("the loader sent nodes before opening the file".to_owned()),
+            None => return Err("the loader thread crashed".to_owned()),
+        };
+        let height = info.default_height();
+        Ok(Self {
+            loader,
+            slot,
+            info,
+            octree,
+            height,
+            done: HashSet::new(),
+            failed: 0,
+            rgb_is_16_bit: false,
+        })
+    }
+
+    /// Draws the cloud at `height`, which it must have, and gives the
+    /// renderer its octree.
+    fn show(&mut self, height: HeightKind, renderer: &mut PointRenderer) -> Result<(), String> {
+        self.height = height;
+        if self.info.heights[height] != Some(HeightSource::Z) {
+            // Node bounds come from the heights of nodes loaded so far, so
+            // start with the root to know where the cloud is.
+            self.octree.show_heights(Some(height));
+            self.load(&[VoxelKey::ROOT], renderer)?;
+        }
+        renderer.set_octree_shape(self.slot, self.octree.shape());
+        Ok(())
+    }
+
+    /// Loads every node `view` needs with `lod`, and returns them.
+    fn load_view(
+        &mut self,
+        view: &lod::View,
+        lod: &LodSettings,
+        renderer: &mut PointRenderer,
+    ) -> Result<lod::Selection, String> {
+        // Loading nodes can refine the bounds of their children (when the
+        // height isn't Z), which can change the selection, so select again
+        // until every node it picks is loaded.
+        loop {
+            let selection = lod::select_nodes(&self.octree, view, lod);
+            let missing: Vec<VoxelKey> = selection
+                .keys
+                .iter()
+                .filter(|key| !self.done.contains(key))
+                .copied()
+                .collect();
+            if missing.is_empty() {
+                return Ok(selection);
+            }
+            eprintln!(
+                "Loading {} nodes ({} points selected)",
+                missing.len(),
+                format_count(selection.points)
+            );
+            self.load(&missing, renderer)?;
+        }
+    }
+
+    /// How `style` colours this cloud.
+    fn point_color(&self, style: &StyleArgs) -> PointColor {
+        style.point_color(self.info.has_rgb, self.rgb_is_16_bit)
+    }
+
     /// Loads `keys` and waits until each has loaded or failed.
-    fn load(&mut self, keys: &[VoxelKey]) -> Result<(), String> {
+    fn load(&mut self, keys: &[VoxelKey], renderer: &mut PointRenderer) -> Result<(), String> {
         self.loader.want(keys.to_vec());
         let mut waiting: HashSet<VoxelKey> = keys.iter().copied().collect();
         while !waiting.is_empty() {
@@ -502,8 +658,8 @@ impl NodeLoader<'_> {
                         Ok(node) => {
                             let colors = node.colors.as_deref();
                             self.rgb_is_16_bit |= colors.is_some_and(uses_16_bit_color);
-                            self.renderer
-                                .insert_node(key, &node.points, colors, &node.classes);
+                            let id = NodeId::new(self.slot, key);
+                            renderer.insert_node(id, &node.points, colors, &node.classes);
                             self.octree.record_node_heights(key, &node.points);
                         }
                         Err(error) => {
@@ -588,6 +744,7 @@ mod tests {
     fn command_line_should_parse_back_to_the_same_camera() {
         let args = RenderArgs {
             source: "C:\\data\\site 1.copc.laz".to_owned(),
+            compare: Some("https://example.com/site 1 (2026).copc.laz".to_owned()),
             output: PathBuf::from("out.png"),
             width: 800,
             height: 600,
@@ -601,7 +758,9 @@ mod tests {
                 fov: Some(22.5),
             },
             style: StyleArgs {
-                color: ColorArg::Height,
+                color: ColorArg::Difference,
+                difference_tolerance: 3.5,
+                difference_depth: Some(0.25),
                 z: Some(HeightKind::AboveGround),
                 point_size_mode: Some(PointSizeArg::Adaptive),
                 point_size: Some(3.0),
@@ -637,11 +796,14 @@ mod tests {
             .render;
 
         assert_eq!(parsed.source, args.source);
+        assert_eq!(parsed.compare, args.compare);
+        assert_eq!(parsed.style.difference_tolerance, 3.5);
+        assert_eq!(parsed.style.difference_depth, Some(0.25));
         assert_eq!(parsed.camera.target, args.camera.target);
         assert_eq!(parsed.camera.pitch, Some(-12.5));
         assert_eq!(parsed.camera.fov, Some(22.5));
         assert_eq!(parsed.camera.projection, Some(ProjectionArg::Orthographic));
-        assert!(parsed.style.no_edl && parsed.style.color == ColorArg::Height);
+        assert!(parsed.style.no_edl && parsed.style.color == ColorArg::Difference);
         assert_eq!(parsed.style.z, Some(HeightKind::AboveGround));
         assert_eq!(parsed.style.size_mode(), PointSizeArg::Adaptive);
         assert_eq!(
@@ -684,6 +846,52 @@ mod tests {
         assert_eq!(parse(&flags).lod().target_spacing_px, 4.0);
         let fixed = [&flags[..], &["--point-size-mode", "fixed"]].concat();
         assert_eq!(parse(&fixed).lod().target_spacing_px, 2.0);
+    }
+
+    #[test]
+    fn command_line_should_leave_out_difference_flags_for_other_colourings() {
+        let argv = ["copcat", "in.copc.laz", "-o", "out.png"];
+        let mut args = Cli::try_parse_from(argv).unwrap().render;
+        args.style.difference_depth = Some(0.5);
+        let line = args.command_line();
+        assert!(!line.contains("--difference"), "{line}");
+        assert!(!line.contains("--compare"), "{line}");
+    }
+
+    #[test]
+    fn difference_should_need_a_second_cloud() {
+        let argv = [
+            "copcat",
+            "in.copc.laz",
+            "-o",
+            "out.png",
+            "--color",
+            "difference",
+        ];
+        let mut args = Cli::try_parse_from(argv).unwrap().render;
+        let error = args.check().unwrap_err();
+        assert!(error.contains("--compare"), "{error}");
+        args.compare = Some("other.copc.laz".to_owned());
+        assert_eq!(args.check(), Ok(()));
+    }
+
+    #[test]
+    fn point_style_should_colour_by_difference_only_when_comparing() {
+        let style = parse(&["--color", "difference", "--difference-tolerance", "3"]);
+        let colors = PerCloud::both(PointColor::Height);
+        let heights = PerCloud::both(HeightKind::Elevation);
+        let comparing = style.point_style(colors, heights, true).difference;
+        assert_eq!(
+            comparing.map(|difference| difference.tolerance_px),
+            Some(3.0)
+        );
+        assert_eq!(
+            comparing.and_then(|difference| difference.depth_tolerance),
+            None
+        );
+        assert_eq!(style.point_style(colors, heights, false).difference, None);
+        let height = parse(&["--color", "height"]);
+        assert_eq!(height.point_style(colors, heights, true).difference, None);
     }
 
     #[test]

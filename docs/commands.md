@@ -1,6 +1,6 @@
 # Commands
 
-Every command in copcat, as of 2026-11-27. The source of truth is
+Every command in copcat, as of 2026-12-08. The source of truth is
 `src/app/commands.rs`; if this list and the code disagree, the code is right.
 
 Shortcuts are the defaults. Ctrl is Cmd on a Mac. Any command, listed in the
@@ -57,6 +57,16 @@ bound in `keybindings`.
 | Open URL… | | `file.open_url` | yes |
 | Browse STAC sources… | | `sources.list` | yes |
 
+### Comparing
+
+| Command | Shortcut | Id | In the palette |
+|---|---|---|---|
+| Compare with file… | | `compare.open` | yes |
+| Compare with URL… | | `compare.open_url` | yes |
+| Close comparison | | `compare.close` | yes |
+| Show or hide cloud A | | `layers.toggle_a` | yes |
+| Show or hide cloud B | | `layers.toggle_b` | yes |
+
 ### View
 
 | Command | Shortcut | Id | In the palette |
@@ -80,6 +90,7 @@ bound in `keybindings`.
 | Colour by height | | `display.color_height` | yes |
 | Colour by RGB | | `display.color_rgb` | yes |
 | Colour by classification | | `display.color_class` | yes |
+| Colour by difference between the clouds | | `display.color_difference` | yes |
 
 ### Export
 

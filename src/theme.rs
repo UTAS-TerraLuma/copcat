@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::difference::DifferenceColors;
+
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow,
     Stroke, TextStyle, Vec2, epaint::text::FontTweak,
@@ -93,6 +95,12 @@ pub struct Colors {
     /// Strong text, spinners, and text on `pressed`. egui uses one colour
     /// for all three.
     pub strong_text: Color32,
+    /// Colouring two clouds by where they differ: points both clouds draw,
+    /// and those only the primary (A) or the compared cloud (B) does. From
+    /// the Okabe–Ito palette, which colour-blind people can tell apart.
+    pub difference_both: Color32,
+    pub difference_a: Color32,
+    pub difference_b: Color32,
 }
 
 /// The two typefaces and the text sizes.
@@ -206,6 +214,11 @@ impl Default for Theme {
                 overlay: Color32::from_black_alpha(160),
                 pressed: Color32::from_rgb(0x3F, 0x6F, 0xC4),
                 strong_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                // A quiet grey, so what differs stands out; vermilion and
+                // sky blue stay apart when eye-dome lighting darkens them.
+                difference_both: Color32::from_rgb(0x8C, 0x8C, 0x8C),
+                difference_a: Color32::from_rgb(0xD5, 0x5E, 0x00),
+                difference_b: Color32::from_rgb(0x56, 0xB4, 0xE9),
             },
             fonts: Fonts {
                 ui: FontChoice {
@@ -296,6 +309,10 @@ impl Theme {
                 // the colour of text on it.
                 pressed: Color32::from_rgb(0x9D, 0xBC, 0xEB),
                 strong_text: Color32::from_rgb(0x00, 0x00, 0x00),
+                // Darker than dark's: grey and sky blue vanish on light grey.
+                difference_both: Color32::from_rgb(0x5C, 0x5C, 0x5C),
+                difference_a: Color32::from_rgb(0xD5, 0x5E, 0x00),
+                difference_b: Color32::from_rgb(0x00, 0x72, 0xB2),
             },
             shape: Shape {
                 popup_shadow: Shadow {
@@ -600,6 +617,17 @@ impl Theme {
         [c.r(), c.g(), c.b()]
     }
 
+    /// The difference colours, as the renderer takes them.
+    pub fn difference_colors(&self) -> DifferenceColors {
+        let bytes = |c: Color32| [c.r(), c.g(), c.b()];
+        let c = &self.colors;
+        DifferenceColors {
+            both: bytes(c.difference_both),
+            a_only: bytes(c.difference_a),
+            b_only: bytes(c.difference_b),
+        }
+    }
+
     /// The X, Y and Z axis colours.
     pub fn axis_colors(&self) -> [Color32; 3] {
         [
@@ -787,6 +815,21 @@ mod tests {
                 .collect();
             marks.push(("subcloud_ink", c.subcloud_ink, "subcloud", c.subcloud));
             check_contrast(&theme, 4.5, &marks);
+        }
+    }
+
+    #[test]
+    fn difference_colours_should_stand_out_from_the_viewport_and_each_other() {
+        for built_in in THEMES {
+            let theme = (built_in.make)();
+            let c = &theme.colors;
+            let colors = [c.difference_both, c.difference_a, c.difference_b];
+            for color in colors {
+                let ratio = contrast_ratio(color, c.viewport);
+                assert!(ratio >= 2.0, "{}: {color:?} is {ratio}:1", theme.name);
+            }
+            let distinct: std::collections::HashSet<_> = colors.iter().collect();
+            assert_eq!(distinct.len(), 3, "{}", theme.name);
         }
     }
 

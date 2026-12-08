@@ -17,6 +17,21 @@ it, so there are no licensing or privacy concerns.
 The integration tests (`tests/common/mod.rs`, `expected`) assert these
 numbers, and `tests/golden/*.png` are renders of this exact file.
 
+`fixture-b.copc.laz` is the same scene changed, to compare with the fixture
+(`python generate_fixture.py b`, which writes only this file). Every point
+they share is at the same coordinates, drawn from the same random numbers:
+
+- 7,621 points, the same format, scale, offsets and bounds
+- The smallest tree (the fourth, at 55, 10 m from the south-west corner) is
+  gone: its 481 points are only in the fixture
+- A new shed on open ground, 6 × 5 m and 3 m tall at 35–41, 20–25 m: 363
+  points (class 6) only in B
+- Classes: 2 ground 3,969; 3 low vegetation 400; 5 high vegetation 1,984;
+  6 building 1,268
+
+`expected_b` in `tests/common/mod.rs` asserts these, and the `difference_*`
+goldens are renders of the two together.
+
 `stac/` holds hand-written STAC catalogs pointing at the fixture, served by
 the test server (`tests/common/server.rs`) for `tests/stac_client.rs` and
 `tests/ui_connectors.rs`:

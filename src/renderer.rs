@@ -5,6 +5,15 @@
 //! 2. eye-dome lighting, which reads that depth and darkens the colour,
 //! 3. debug lines, depth-tested against the points but not shaded by EDL.
 //!
+//! The points can come from two clouds at once (see [`CloudSlot`]): nodes
+//! are kept by [`NodeId`], and how each cloud's points are coloured is in
+//! [`PointStyle`] per cloud.
+//!
+//! To colour two clouds by where they differ ([`PointStyle::difference`]),
+//! the points pass draws each cloud into a scratch target of its own, and a
+//! fullscreen pass compares their depths (`difference.wgsl`) and writes the
+//! colour and depth the other passes then use.
+//!
 //! The same passes can also run without a window (see [`PointRenderer::headless`])
 //! and be read back as an image with [`PointRenderer::capture`].
 
@@ -20,6 +29,8 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{OrbitCamera, Projection};
 use crate::classification;
+use crate::cloud::{CloudSlot, NodeId, PerCloud};
+use crate::difference::DifferenceStyle;
 use crate::heights::{HeightKind, PerHeight};
 use crate::loader::NodePoints;
 use crate::lod;
@@ -38,7 +49,10 @@ struct Uniforms {
     point_size: f32,
     z_min: f32,
     z_max: f32,
-    color_scale: f32,
+    /// Keeps the fields after it where `points.wgsl` has them. (RGB's
+    /// scale, which was here, differs per cloud, so it's in
+    /// [`NodeUniforms`].)
+    _padding: f32,
     /// Pixels per metre at 1 m depth (perspective) or any depth
     /// (orthographic): see [`lod::pixel_scale`].
     pixel_scale: f32,
@@ -57,10 +71,11 @@ struct Uniforms {
     class_colors: [[f32; 4]; 256],
 }
 
-/// What adaptive point sizes need to know about the node being drawn. Must
-/// match `Node` in `points.wgsl`. One per drawn node, each at a multiple of
-/// the device's uniform offset alignment in a buffer bound with a dynamic
-/// offset.
+/// What the shader needs to know about the node being drawn: where it is,
+/// for adaptive point sizes, and what differs between its cloud and the
+/// other. Must match `Node` in `points.wgsl`. One per drawn node, each at a
+/// multiple of the device's uniform offset alignment in a buffer bound with
+/// a dynamic offset.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct NodeUniforms {
@@ -70,15 +85,27 @@ struct NodeUniforms {
     spacing: f32,
     /// [`lod::finest_spacing`] for the node: octants 0 to 3, then 4 to 7.
     finest: [[f32; 4]; 2],
+    /// Multiplies the node's RGB: see [`PointColor::Rgb`].
+    color_scale: f32,
+    /// Rounds the size up to a multiple of 16 bytes, as WGSL does.
+    _padding: [f32; 3],
 }
 
 impl NodeUniforms {
-    fn new(shape: &lod::OctreeShape, key: &VoxelKey, spacing: f32, finest: [f32; 8]) -> Self {
+    fn new(
+        shape: &lod::OctreeShape,
+        key: &VoxelKey,
+        spacing: f32,
+        finest: [f32; 8],
+        color: PointColor,
+    ) -> Self {
         let [a, b, c, d, e, f, g, h] = finest;
         Self {
             centre: shape.node_centre(key).to_array(),
             spacing,
             finest: [[a, b, c, d], [e, f, g, h]],
+            color_scale: color.scale(),
+            _padding: [0.0; 3],
         }
     }
 }
@@ -170,6 +197,44 @@ struct EdlUniforms {
     _padding: [f32; 2],
 }
 
+/// Must match `DifferenceUniforms` in `difference.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct DifferenceUniforms {
+    near: f32,
+    far: f32,
+    /// A WGSL `u32` used as a bool.
+    orthographic: u32,
+    tolerance_px: f32,
+    /// Negative matches any depth.
+    depth_tolerance: f32,
+    /// Where WGSL puts the colours: at a multiple of 16 bytes.
+    _padding: [f32; 3],
+    both: [f32; 4],
+    a_only: [f32; 4],
+    b_only: [f32; 4],
+}
+
+impl DifferenceUniforms {
+    fn new(camera: &OrbitCamera, difference: &DifferenceStyle) -> Self {
+        let (near, far) = camera.clip_planes();
+        // Unconverted, like the background: the target isn't sRGB.
+        let color = |[r, g, b]: [u8; 3]| [r, g, b, u8::MAX].map(|c| f32::from(c) / 255.0);
+        let colors = &difference.colors;
+        Self {
+            near,
+            far,
+            orthographic: u32::from(camera.projection() == Projection::Orthographic),
+            tolerance_px: difference.tolerance_px,
+            depth_tolerance: difference.depth_tolerance.unwrap_or(-1.0),
+            _padding: [0.0; 3],
+            both: color(colors.both),
+            a_only: color(colors.a_only),
+            b_only: color(colors.b_only),
+        }
+    }
+}
+
 /// One end of a debug line segment. Must match `lines.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -217,6 +282,14 @@ impl PointColor {
     pub fn rgb(is_16_bit: bool) -> Self {
         Self::Rgb {
             scale: if is_16_bit { 1.0 } else { 257.0 },
+        }
+    }
+
+    /// What the shader multiplies RGB by: 1 for the other colourings.
+    fn scale(self) -> f32 {
+        match self {
+            Self::Height | Self::Classification => 1.0,
+            Self::Rgb { scale } => scale,
         }
     }
 }
@@ -307,15 +380,21 @@ pub struct PointStyle {
     pub size_px: f32,
     /// Size points by their spacing on screen instead of `size_px`.
     pub adaptive: Option<AdaptiveSize>,
-    pub color: PointColor,
-    /// Which height to draw points at.
-    pub height: HeightKind,
+    /// How each cloud's points are coloured. Clouds can differ in RGB: one
+    /// may have none, or store it in 8 bits.
+    pub color: PerCloud<PointColor>,
+    /// Which height to draw each cloud's points at. A cloud may not have
+    /// the height the other is drawn at.
+    pub height: PerCloud<HeightKind>,
     /// `None` turns eye-dome lighting off.
     pub edl: Option<EdlSettings>,
     /// Only draw points above this outline, such as a subcloud's.
     pub clip: Option<Footprint>,
     /// The colour behind the points, as sRGB bytes.
     pub background: [u8; 3],
+    /// Colour by where the two clouds differ on screen instead of by
+    /// `color`. `None` draws each cloud's points in their own colours.
+    pub difference: Option<DifferenceStyle>,
 }
 
 /// An RGBA image read back from the GPU, rows top to bottom.
@@ -340,6 +419,11 @@ pub struct PointRenderer {
     class_lifted_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     edl_pipeline: wgpu::RenderPipeline,
+    /// Compares the two clouds' depths: see [`PointStyle::difference`].
+    difference_pipeline: wgpu::RenderPipeline,
+    /// The difference pass reads both scratch depths, so its bind group is
+    /// rebuilt with them.
+    difference_bind_group_layout: wgpu::BindGroupLayout,
     /// Kept to build each viewport's bind group.
     bind_group_layout: wgpu::BindGroupLayout,
     /// Per-node uniforms, bound at a dynamic offset for each draw.
@@ -347,13 +431,13 @@ pub struct PointRenderer {
     /// Bytes from one node's uniforms to the next: their size rounded up to
     /// the device's uniform offset alignment (usually 256).
     node_stride: u64,
-    /// The cloud's octree, for each node's centre and spacing.
-    octree_shape: lod::OctreeShape,
+    /// Each cloud's octree, for its nodes' centres and spacing.
+    octree_shapes: PerCloud<lod::OctreeShape>,
     /// The EDL bind group includes the depth texture, so it's rebuilt with
     /// the render target.
     edl_bind_group_layout: wgpu::BindGroupLayout,
     /// GPU copies of loaded octree nodes, drawn or cached for later.
-    nodes: HashMap<VoxelKey, NodeBuffer>,
+    nodes: HashMap<NodeId, NodeBuffer>,
     /// Total points across `nodes`.
     resident_points: u64,
     lines: Option<LineBuffer>,
@@ -377,8 +461,12 @@ pub struct Viewport {
     /// Every drawn node's [`NodeUniforms`], grown when more are drawn.
     nodes: NodeUniformBuffer,
     edl_uniform_buffer: wgpu::Buffer,
+    difference_uniform_buffer: wgpu::Buffer,
     /// Created on the first `render`, and again when the size changes.
     target: Option<RenderTarget>,
+    /// Each cloud's own image, for colouring by difference. Created on the
+    /// first such frame, and again when the size changes.
+    difference: Option<DifferenceTargets>,
     /// The target's colour texture as egui knows it. Kept across rebuilt
     /// targets, so the id egui is drawing stays valid.
     texture_id: Option<egui::TextureId>,
@@ -421,6 +509,17 @@ struct RenderTarget {
     edl_bind_group: wgpu::BindGroup,
     /// Whether `Viewport::texture_id` points at this target's colour yet.
     registered: bool,
+}
+
+/// What each cloud is drawn into on its own, to compare them.
+struct DifferenceTargets {
+    size: [u32; 2],
+    /// Colour is drawn but not used: the point pipelines need somewhere to
+    /// draw it.
+    color: PerCloud<wgpu::TextureView>,
+    depth: PerCloud<wgpu::TextureView>,
+    /// Reads both depths.
+    bind_group: wgpu::BindGroup,
 }
 
 impl PointRenderer {
@@ -631,6 +730,47 @@ impl PointRenderer {
             },
         );
 
+        let depth_read_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let difference_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("difference_bind_group_layout"),
+                entries: &[
+                    uniform_layout_entry(0, wgpu::ShaderStages::FRAGMENT),
+                    depth_read_entry(1),
+                    depth_read_entry(2),
+                ],
+            });
+        let difference_pipeline = create_pipeline(
+            device,
+            PipelineConfig {
+                label: "difference_pipeline",
+                layout: &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("difference_pipeline_layout"),
+                    bind_group_layouts: &[Some(&difference_bind_group_layout)],
+                    immediate_size: 0,
+                }),
+                shader: &device.create_shader_module(wgpu::include_wgsl!("difference.wgsl")),
+                vertex_entry: "vs_main",
+                vertex_buffers: &[],
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                // Writes the nearer cloud's depth wherever either draws.
+                depth: Some(DepthTest {
+                    write: true,
+                    compare: wgpu::CompareFunction::Always,
+                }),
+                blend: None,
+            },
+        );
+
         Self {
             device: device.clone(),
             queue,
@@ -643,10 +783,12 @@ impl PointRenderer {
             class_lifted_pipeline,
             line_pipeline,
             edl_pipeline,
+            difference_pipeline,
+            difference_bind_group_layout,
             bind_group_layout,
             node_bind_group_layout,
             node_stride,
-            octree_shape: lod::OctreeShape::default(),
+            octree_shapes: PerCloud::default(),
             edl_bind_group_layout,
             nodes: HashMap::new(),
             resident_points: 0,
@@ -677,7 +819,13 @@ impl PointRenderer {
                 "edl_uniforms",
                 size_of::<EdlUniforms>(),
             ),
+            difference_uniform_buffer: create_uniform_buffer(
+                device,
+                "difference_uniforms",
+                size_of::<DifferenceUniforms>(),
+            ),
             target: None,
+            difference: None,
             texture_id: None,
         }
     }
@@ -718,14 +866,14 @@ impl PointRenderer {
         self.z_range = z_range;
     }
 
-    /// The open cloud's octree, which adaptive point sizes are worked out
-    /// from. Set it when a cloud opens.
-    pub fn set_octree_shape(&mut self, shape: lod::OctreeShape) {
-        self.octree_shape = shape;
+    /// The octree of the cloud in `slot`, which adaptive point sizes are
+    /// worked out from. Set it when a cloud opens.
+    pub fn set_octree_shape(&mut self, slot: CloudSlot, shape: lod::OctreeShape) {
+        self.octree_shapes[slot] = shape;
     }
 
-    pub fn has_node(&self, key: &VoxelKey) -> bool {
-        self.nodes.contains_key(key)
+    pub fn has_node(&self, id: &NodeId) -> bool {
+        self.nodes.contains_key(id)
     }
 
     pub fn node_count(&self) -> usize {
@@ -740,7 +888,7 @@ impl PointRenderer {
     /// `classes` have one entry per position.
     pub fn insert_node(
         &mut self,
-        key: VoxelKey,
+        id: NodeId,
         points: &NodePoints,
         colors: Option<&[[u16; 4]]>,
         classes: &[u32],
@@ -769,38 +917,50 @@ impl PointRenderer {
             last_drawn: self.frame,
         };
         self.resident_points += u64::from(node.count);
-        if let Some(previous) = self.nodes.insert(key, node) {
+        if let Some(previous) = self.nodes.insert(id, node) {
             self.resident_points -= u64::from(previous.count);
         }
     }
 
+    /// Drops every node, of both clouds.
     pub fn clear_nodes(&mut self) {
         self.nodes.clear();
         self.resident_points = 0;
     }
 
-    /// Frees the least recently drawn nodes, except those in `keep`, until at most
-    /// `max_points` are resident. Returns the evicted keys.
-    pub fn evict_to_budget(&mut self, max_points: u64, keep: &HashSet<VoxelKey>) -> Vec<VoxelKey> {
+    /// Drops the nodes of the cloud in `slot`, for closing or reopening it.
+    pub fn clear_cloud(&mut self, slot: CloudSlot) {
+        let resident = &mut self.resident_points;
+        self.nodes.retain(|id, node| {
+            let other = id.cloud != slot;
+            if !other {
+                *resident -= u64::from(node.count);
+            }
+            other
+        });
+    }
+
+    /// Frees the least recently drawn nodes of either cloud, except those
+    /// in `keep`, until at most `max_points` are resident. Returns the
+    /// evicted nodes.
+    pub fn evict_to_budget(&mut self, max_points: u64, keep: &HashSet<NodeId>) -> Vec<NodeId> {
         if self.resident_points <= max_points {
             return Vec::new();
         }
-        let mut candidates: Vec<(u64, VoxelKey)> = self
+        let cached = self
             .nodes
             .iter()
-            .filter(|(key, _)| !keep.contains(key))
-            .map(|(key, node)| (node.last_drawn, *key))
+            .filter(|(id, _)| !keep.contains(id))
+            .map(|(id, node)| CachedNode {
+                id: *id,
+                last_drawn: node.last_drawn,
+                count: node.count,
+            })
             .collect();
-        candidates.sort_unstable_by_key(|(last_drawn, _)| *last_drawn);
-
-        let mut evicted = Vec::new();
-        for (_, key) in candidates {
-            if self.resident_points <= max_points {
-                break;
-            }
-            if let Some(node) = self.nodes.remove(&key) {
+        let evicted = choose_evictions(cached, self.resident_points, max_points);
+        for id in &evicted {
+            if let Some(node) = self.nodes.remove(id) {
                 self.resident_points -= u64::from(node.count);
-                evicted.push(key);
             }
         }
         evicted
@@ -816,7 +976,7 @@ impl PointRenderer {
         size: [u32; 2],
         camera: &OrbitCamera,
         style: &PointStyle,
-        visible: &[VoxelKey],
+        visible: &[NodeId],
         lines: &[LineVertex],
     ) -> egui::TextureId {
         self.draw(viewport, size, camera, style, visible, lines);
@@ -831,7 +991,7 @@ impl PointRenderer {
         size: [u32; 2],
         camera: &OrbitCamera,
         style: &PointStyle,
-        visible: &[VoxelKey],
+        visible: &[NodeId],
     ) -> Result<Image, String> {
         let max = self.max_image_size();
         if size.iter().any(|&side| side == 0 || side > max) {
@@ -947,7 +1107,7 @@ impl PointRenderer {
         size: [u32; 2],
         camera: &OrbitCamera,
         style: &PointStyle,
-        visible: &[VoxelKey],
+        visible: &[NodeId],
         lines: &[LineVertex],
     ) {
         let size = [size[0].max(1), size[1].max(1)];
@@ -958,19 +1118,25 @@ impl PointRenderer {
         };
 
         self.frame += 1;
-        for key in visible {
-            if let Some(node) = self.nodes.get_mut(key) {
+        for id in visible {
+            if let Some(node) = self.nodes.get_mut(id) {
                 node.last_drawn = self.frame;
             }
         }
         self.upload_lines(lines);
         self.write_uniforms(viewport, size, camera, style);
-        let drawable: Vec<VoxelKey> = visible
+        let drawable: Vec<NodeId> = visible
             .iter()
-            .filter(|key| self.nodes.get(key).is_some_and(|node| node.count > 0))
+            .filter(|id| self.nodes.get(id).is_some_and(|node| node.count > 0))
             .copied()
             .collect();
-        self.write_node_uniforms(viewport, &drawable);
+        self.write_node_uniforms(viewport, &drawable, style);
+        // Each node's uniforms are at its place in `drawable`.
+        let draws: Vec<NodeDraw> = drawable
+            .iter()
+            .enumerate()
+            .map(|(uniforms, &id)| NodeDraw { id, uniforms })
+            .collect();
 
         let mut encoder = self
             .device
@@ -978,64 +1144,23 @@ impl PointRenderer {
                 label: Some("point_encoder"),
             });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("point_pass"),
-                color_attachments: &[Some(color_attachment(
-                    &target.color,
-                    wgpu::LoadOp::Clear(background_color(style.background)),
-                ))],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        // Kept for the EDL and line passes.
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &viewport.bind_group, &[]);
-            // One draw per node keeps nodes independent, so loading or evicting
-            // one never touches the others' buffers.
-            for (index, key) in drawable.iter().enumerate() {
-                let node = &self.nodes[key];
-                // Within the buffer's size, so it fits in a u32.
-                let offset = (index as u64 * self.node_stride) as u32;
-                pass.set_bind_group(1, &viewport.nodes.bind_group, &[offset]);
-                // Every node of a cloud has the same buffers, so in practice
-                // this picks the same pipeline for each.
-                let lifted = node.heights[style.height].as_ref();
-                let pipeline = match (style.color, lifted.is_some()) {
-                    (PointColor::Height, false) => &self.height_pipeline,
-                    (PointColor::Height, true) => &self.height_lifted_pipeline,
-                    (PointColor::Rgb { .. }, false) => &self.rgb_pipeline,
-                    (PointColor::Rgb { .. }, true) => &self.rgb_lifted_pipeline,
-                    (PointColor::Classification, false) => &self.class_pipeline,
-                    (PointColor::Classification, true) => &self.class_lifted_pipeline,
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_vertex_buffer(0, node.positions.slice(..));
-                match style.color {
-                    PointColor::Height => {}
-                    PointColor::Rgb { .. } => {
-                        // The RGB pipeline needs both buffers; a node without
-                        // colour can't be drawn with it.
-                        let Some(colors) = &node.colors else { continue };
-                        pass.set_vertex_buffer(1, colors.slice(..));
-                    }
-                    PointColor::Classification => {
-                        pass.set_vertex_buffer(1, node.classes.slice(..));
-                    }
-                }
-                if let Some(heights) = lifted {
-                    pass.set_vertex_buffer(2, heights.slice(..));
-                }
-                pass.draw(0..VERTICES_PER_POINT, 0..node.count);
-            }
+        let background = background_color(style.background);
+        if style.difference.is_some() {
+            self.difference_passes(&mut encoder, viewport, &target, background, style, &draws);
+        } else {
+            let points_target = PointTarget {
+                color: &target.color,
+                depth: &target.depth,
+                background,
+            };
+            self.point_pass(
+                &mut encoder,
+                viewport,
+                points_target,
+                style.color,
+                style.height,
+                &draws,
+            );
         }
 
         if style.edl.is_some() {
@@ -1080,26 +1205,190 @@ impl PointRenderer {
         viewport.target = Some(target);
     }
 
+    /// Draws each cloud's `nodes` into its own scratch target, then
+    /// compares them into `target`'s colour and depth (cleared to
+    /// `background` first) with the difference pass.
+    fn difference_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &mut Viewport,
+        target: &RenderTarget,
+        background: wgpu::Color,
+        style: &PointStyle,
+        nodes: &[NodeDraw],
+    ) {
+        let scratch = match viewport.difference.take() {
+            Some(scratch) if scratch.size == target.size => scratch,
+            _ => self.create_difference_targets(target.size, &viewport.difference_uniform_buffer),
+        };
+        for slot in CloudSlot::ALL {
+            let of_cloud: Vec<NodeDraw> = nodes
+                .iter()
+                .filter(|draw| draw.id.cloud == slot)
+                .copied()
+                .collect();
+            let points_target = PointTarget {
+                color: &scratch.color[slot],
+                depth: &scratch.depth[slot],
+                background: wgpu::Color::BLACK,
+            };
+            // Only the depth is compared, so the cheapest colouring, which
+            // every node can be drawn with, does.
+            self.point_pass(
+                encoder,
+                viewport,
+                points_target,
+                PerCloud::both(PointColor::Height),
+                style.height,
+                &of_cloud,
+            );
+        }
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("difference_pass"),
+            color_attachments: &[Some(color_attachment(
+                &target.color,
+                wgpu::LoadOp::Clear(background),
+            ))],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &target.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    // Kept for the EDL and line passes.
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.difference_pipeline);
+        pass.set_bind_group(0, &scratch.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        viewport.difference = Some(scratch);
+    }
+
+    /// Clears `target` to its background and depth, then draws `nodes`
+    /// into it, one draw call each, with `viewport`'s uniforms, each
+    /// cloud's coloured as `colors` says and at the height `heights` says.
+    /// Each node's [`NodeUniforms`] must already be in `viewport` at its
+    /// index.
+    ///
+    /// The point pass on its own, so the points of each cloud can be drawn
+    /// into a target of their own and the two compared.
+    fn point_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &Viewport,
+        target: PointTarget<'_>,
+        colors: PerCloud<PointColor>,
+        heights: PerCloud<HeightKind>,
+        nodes: &[NodeDraw],
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("point_pass"),
+            color_attachments: &[Some(color_attachment(
+                target.color,
+                wgpu::LoadOp::Clear(target.background),
+            ))],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: target.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    // Kept for the EDL and line passes.
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &viewport.bind_group, &[]);
+        // One draw per node keeps nodes independent, so loading or evicting
+        // one never touches the others' buffers.
+        for draw in nodes {
+            let Some(node) = self.nodes.get(&draw.id) else {
+                continue;
+            };
+            // Within the buffer's size, so it fits in a u32.
+            let offset = (draw.uniforms as u64 * self.node_stride) as u32;
+            pass.set_bind_group(1, &viewport.nodes.bind_group, &[offset]);
+            // Every node of a cloud has the same buffers, so in practice
+            // this picks the same pipeline for each of a cloud's nodes.
+            let color = colors[draw.id.cloud];
+            let lifted = node.heights[heights[draw.id.cloud]].as_ref();
+            let pipeline = match (color, lifted.is_some()) {
+                (PointColor::Height, false) => &self.height_pipeline,
+                (PointColor::Height, true) => &self.height_lifted_pipeline,
+                (PointColor::Rgb { .. }, false) => &self.rgb_pipeline,
+                (PointColor::Rgb { .. }, true) => &self.rgb_lifted_pipeline,
+                (PointColor::Classification, false) => &self.class_pipeline,
+                (PointColor::Classification, true) => &self.class_lifted_pipeline,
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, node.positions.slice(..));
+            match color {
+                PointColor::Height => {}
+                PointColor::Rgb { .. } => {
+                    // The RGB pipeline needs both buffers; a node without
+                    // colour can't be drawn with it.
+                    let Some(colors) = &node.colors else { continue };
+                    pass.set_vertex_buffer(1, colors.slice(..));
+                }
+                PointColor::Classification => {
+                    pass.set_vertex_buffer(1, node.classes.slice(..));
+                }
+            }
+            if let Some(heights) = lifted {
+                pass.set_vertex_buffer(2, heights.slice(..));
+            }
+            pass.draw(0..VERTICES_PER_POINT, 0..node.count);
+        }
+    }
+
     /// Writes each node's [`NodeUniforms`] in the order they're drawn,
     /// growing the viewport's buffer if needed.
-    fn write_node_uniforms(&self, viewport: &mut Viewport, drawable: &[VoxelKey]) {
+    fn write_node_uniforms(
+        &self,
+        viewport: &mut Viewport,
+        drawable: &[NodeId],
+        style: &PointStyle,
+    ) {
         if drawable.len() > viewport.nodes.capacity {
             viewport.nodes = self.create_node_uniforms(drawable.len().next_power_of_two());
         }
-        let shape = &self.octree_shape;
         let drawn: Vec<lod::DrawnNode> = drawable
             .iter()
-            .map(|key| {
-                let node = &self.nodes[key];
-                let spacing = node_spacing(shape, key, node.measured_spacing);
-                lod::DrawnNode::new(shape, *key, spacing, node.count)
+            .map(|id| {
+                let shape = &self.octree_shapes[id.cloud];
+                let node = &self.nodes[id];
+                let spacing = node_spacing(shape, &id.key, node.measured_spacing);
+                lod::DrawnNode::new(shape, id.key, spacing, node.count)
             })
             .collect();
-        let finest = lod::finest_spacing(&drawn);
+        // Per cloud: the clouds' octrees are separate, so one's nodes never
+        // make the other's points smaller.
+        let finest = PerCloud {
+            a: finest_spacing_of(CloudSlot::A, drawable, &drawn),
+            b: finest_spacing_of(CloudSlot::B, drawable, &drawn),
+        };
         let stride = self.node_stride as usize;
         let mut bytes = vec![0; drawable.len() * stride];
-        for (node, slot) in drawn.iter().zip(bytes.chunks_exact_mut(stride)) {
-            let uniforms = NodeUniforms::new(shape, &node.key, node.spacing, finest[&node.key]);
+        for ((id, node), slot) in drawable
+            .iter()
+            .zip(&drawn)
+            .zip(bytes.chunks_exact_mut(stride))
+        {
+            let uniforms = NodeUniforms::new(
+                &self.octree_shapes[id.cloud],
+                &node.key,
+                node.spacing,
+                finest[id.cloud][&node.key],
+                style.color[id.cloud],
+            );
             slot[..size_of::<NodeUniforms>()].copy_from_slice(bytemuck::bytes_of(&uniforms));
         }
         if !bytes.is_empty() {
@@ -1125,10 +1414,7 @@ impl PointRenderer {
             point_size: style.size_px,
             z_min: self.z_range[0],
             z_max: self.z_range[1],
-            color_scale: match style.color {
-                PointColor::Height | PointColor::Classification => 1.0,
-                PointColor::Rgb { scale } => scale,
-            },
+            _padding: 0.0,
             pixel_scale: lod::pixel_scale(camera, size),
             target_spacing: style.adaptive.map_or(1.0, |size| size.target_spacing_px),
             adaptive,
@@ -1156,6 +1442,13 @@ impl PointRenderer {
                 bytemuck::bytes_of(&edl_uniforms),
             );
         }
+        if let Some(difference) = &style.difference {
+            queue.write_buffer(
+                &viewport.difference_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&DifferenceUniforms::new(camera, difference)),
+            );
+        }
     }
 
     fn upload_lines(&mut self, lines: &[LineVertex]) {
@@ -1179,25 +1472,90 @@ impl PointRenderer {
         }
     }
 
+    /// A texture of `size` to draw into.
+    fn create_texture(
+        &self,
+        label: &str,
+        size: [u32; 2],
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    }
+
+    fn create_difference_targets(
+        &self,
+        size: [u32; 2],
+        uniforms: &wgpu::Buffer,
+    ) -> DifferenceTargets {
+        let view = |texture: wgpu::Texture| texture.create_view(&Default::default());
+        let color = || {
+            view(self.create_texture(
+                "difference_color",
+                size,
+                COLOR_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ))
+        };
+        // TEXTURE_BINDING so the difference pass can read them.
+        let depth = || {
+            view(self.create_texture(
+                "difference_depth",
+                size,
+                DEPTH_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ))
+        };
+        let color = PerCloud {
+            a: color(),
+            b: color(),
+        };
+        let depth = PerCloud {
+            a: depth(),
+            b: depth(),
+        };
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("difference_bind_group"),
+            layout: &self.difference_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&depth.a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&depth.b),
+                },
+            ],
+        });
+        DifferenceTargets {
+            size,
+            color,
+            depth,
+            bind_group,
+        }
+    }
+
     fn create_target(&self, size: [u32; 2], edl_uniforms: &wgpu::Buffer) -> RenderTarget {
         let device = &self.device;
-        let extent = wgpu::Extent3d {
-            width: size[0],
-            height: size[1],
-            depth_or_array_layers: 1,
-        };
-        let make_texture = |label, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
+        let make_texture = |label, format, usage| self.create_texture(label, size, format, usage);
         // TEXTURE_BINDING so egui can show it, COPY_SRC so `capture` can read it.
         let color_texture = make_texture(
             "point_color",
@@ -1238,6 +1596,68 @@ impl PointRenderer {
             registered: false,
         }
     }
+}
+
+/// A node to draw in a point pass.
+#[derive(Clone, Copy, Debug)]
+struct NodeDraw {
+    id: NodeId,
+    /// Where its [`NodeUniforms`] are in the viewport's buffer, counted in
+    /// nodes.
+    uniforms: usize,
+}
+
+/// What a point pass draws into.
+struct PointTarget<'a> {
+    color: &'a wgpu::TextureView,
+    depth: &'a wgpu::TextureView,
+    /// What the colour is cleared to first.
+    background: wgpu::Color,
+}
+
+/// [`lod::finest_spacing`] for the drawn nodes of the cloud in `slot`.
+/// `drawn` has one entry per node in `ids`.
+fn finest_spacing_of(
+    slot: CloudSlot,
+    ids: &[NodeId],
+    drawn: &[lod::DrawnNode],
+) -> HashMap<VoxelKey, [f32; 8]> {
+    let of_cloud: Vec<lod::DrawnNode> = ids
+        .iter()
+        .zip(drawn)
+        .filter(|(id, _)| id.cloud == slot)
+        .map(|(_, node)| *node)
+        .collect();
+    lod::finest_spacing(&of_cloud)
+}
+
+/// A cached node, as [`choose_evictions`] weighs it.
+#[derive(Clone, Copy, Debug)]
+struct CachedNode {
+    id: NodeId,
+    /// The frame it was last drawn in.
+    last_drawn: u64,
+    count: u32,
+}
+
+/// Which of `candidates` to free, least recently drawn first (of either
+/// cloud), to bring `resident` points down to `max_points`.
+fn choose_evictions(
+    mut candidates: Vec<CachedNode>,
+    resident: u64,
+    max_points: u64,
+) -> Vec<NodeId> {
+    candidates.sort_unstable_by_key(|node| node.last_drawn);
+    let mut resident = resident;
+    let mut evicted = Vec::new();
+    for node in candidates {
+        if resident <= max_points {
+            break;
+        }
+        resident -= u64::from(node.count);
+        evicted.push(node.id);
+    }
+    evicted
 }
 
 /// `result = destination × source`: the EDL pass outputs a shade factor that
@@ -1431,14 +1851,19 @@ mod tests {
         let shape = lod::OctreeShape {
             halfsize: 100.0,
             spacing: 8.0,
+            ..lod::OctreeShape::default()
         };
         let finest = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let uniforms = NodeUniforms::new(&shape, &VoxelKey::ROOT, 8.0, finest);
+        let color = PointColor::rgb(false);
+        let uniforms = NodeUniforms::new(&shape, &VoxelKey::ROOT, 8.0, finest, color);
         assert_eq!(
             uniforms.finest,
             [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
         );
-        assert_eq!(size_of::<NodeUniforms>(), 48);
+        assert_eq!(uniforms.color_scale, 257.0);
+        // `Node` in points.wgsl: two vec4s' worth, two more of octants,
+        // then the colour scale padded to a whole vec4.
+        assert_eq!(size_of::<NodeUniforms>(), 64);
     }
 
     #[test]
@@ -1446,6 +1871,7 @@ mod tests {
         let shape = lod::OctreeShape {
             halfsize: 100.0,
             spacing: 8.0,
+            ..lod::OctreeShape::default()
         };
         assert_eq!(node_spacing(&shape, &VoxelKey::ROOT, 12.0), 12.0);
         assert_eq!(node_spacing(&shape, &VoxelKey::ROOT, f32::INFINITY), 8.0);
@@ -1484,6 +1910,63 @@ mod tests {
             .collect();
         let spacing = measured_spacing(&patches);
         assert!((spacing - 1.0).abs() < 0.2, "{spacing}");
+    }
+
+    fn cached(cloud: CloudSlot, x: i32, last_drawn: u64) -> CachedNode {
+        let key = VoxelKey {
+            level: 1,
+            x,
+            y: 0,
+            z: 0,
+        };
+        CachedNode {
+            id: NodeId::new(cloud, key),
+            last_drawn,
+            count: 100,
+        }
+    }
+
+    #[test]
+    fn choose_evictions_should_free_the_least_recently_drawn_of_either_cloud() {
+        let candidates = vec![
+            cached(CloudSlot::A, 0, 5),
+            cached(CloudSlot::B, 0, 2),
+            cached(CloudSlot::A, 1, 3),
+            cached(CloudSlot::B, 1, 9),
+        ];
+        // 400 resident, 200 allowed: the two drawn longest ago go.
+        let evicted = choose_evictions(candidates, 400, 200);
+        assert_eq!(
+            evicted,
+            [cached(CloudSlot::B, 0, 0).id, cached(CloudSlot::A, 1, 0).id]
+        );
+    }
+
+    #[test]
+    fn choose_evictions_should_keep_everything_within_the_budget() {
+        let candidates = vec![cached(CloudSlot::A, 0, 1), cached(CloudSlot::B, 0, 1)];
+        assert!(choose_evictions(candidates, 200, 200).is_empty());
+    }
+
+    #[test]
+    fn finest_spacing_of_should_not_let_one_clouds_nodes_shrink_the_others() {
+        let root = VoxelKey::ROOT;
+        let child = root.children()[0];
+        let ids = [
+            NodeId::new(CloudSlot::A, root),
+            NodeId::new(CloudSlot::B, child),
+        ];
+        let node = |key, spacing| lod::DrawnNode {
+            key,
+            spacing,
+            spread_spacing: spacing,
+        };
+        let drawn = [node(root, 8.0), node(child, 1.0)];
+        assert_eq!(
+            finest_spacing_of(CloudSlot::A, &ids, &drawn)[&root],
+            [8.0; 8]
+        );
+        assert!(!finest_spacing_of(CloudSlot::B, &ids, &drawn).contains_key(&root));
     }
 
     #[test]

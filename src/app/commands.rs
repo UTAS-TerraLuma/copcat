@@ -13,6 +13,7 @@
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
 use crate::camera::{Projection, ViewPreset};
+use crate::cloud::CloudSlot;
 use crate::subcloud::ShapeKind;
 
 use super::Mode;
@@ -31,6 +32,18 @@ pub(crate) enum Command {
     /// List the data sources in the command palette, to browse one or add
     /// a STAC source.
     BrowseSources,
+    /// Open a COPC file path or URL to compare with the open cloud, in its
+    /// coordinates, replacing any cloud compared already.
+    CompareSource(String),
+    /// Choose a file to compare with the open cloud.
+    CompareWithFile,
+    /// Type a URL or path to compare with the open cloud, in the command
+    /// palette.
+    CompareWithUrl,
+    /// Close the cloud being compared, or stop opening it.
+    CloseComparison,
+    /// Show or hide one of the open clouds.
+    ToggleLayer(CloudSlot),
     /// Switch modes. Subcloud mode returns to the last subcloud drawn.
     SetMode(Mode),
     /// Pick a subcloud tool: the next drag on the explore view draws this
@@ -152,16 +165,19 @@ const fn info(
 
 impl Command {
     /// Every command that needs no argument: what a settings file's
-    /// keybindings can name. Leaves out [`Command::OpenSource`], which needs
-    /// a source.
+    /// keybindings can name. Leaves out [`Command::OpenSource`] and
+    /// [`Command::CompareSource`], which need a source.
     pub(crate) fn all() -> Vec<Self> {
         let mut commands = vec![
             Self::OpenFileDialog,
             Self::OpenUrlDialog,
             Self::BrowseSources,
-            Self::SetMode(Mode::Explore),
-            Self::SetMode(Mode::Subcloud),
+            Self::CompareWithFile,
+            Self::CompareWithUrl,
+            Self::CloseComparison,
         ];
+        commands.extend(CloudSlot::ALL.map(Self::ToggleLayer));
+        commands.extend([Self::SetMode(Mode::Explore), Self::SetMode(Mode::Subcloud)]);
         commands.extend(ShapeKind::ALL.map(Self::SubcloudTool));
         commands.extend([Self::CancelSubcloudTool, Self::CloseSubcloud]);
         commands.extend(ViewPreset::ALL.map(Self::SetView));
@@ -203,6 +219,11 @@ impl Command {
             Self::OpenFileDialog,
             Self::OpenUrlDialog,
             Self::BrowseSources,
+            Self::CompareWithFile,
+            Self::CompareWithUrl,
+            Self::CloseComparison,
+            Self::ToggleLayer(CloudSlot::A),
+            Self::ToggleLayer(CloudSlot::B),
             Self::SetProjection(Projection::Perspective),
             Self::SetProjection(Projection::Orthographic),
             Self::ToggleProjection,
@@ -258,6 +279,16 @@ impl Command {
             Self::OpenFileDialog => info("file.open", "Open file…", None),
             Self::OpenUrlDialog => info("file.open_url", "Open URL…", None),
             Self::BrowseSources => info("sources.list", "Browse STAC sources…", None),
+            Self::CompareSource(_) => info("compare.open_source", "Compare with source", None),
+            Self::CompareWithFile => info("compare.open", "Compare with file…", None),
+            Self::CompareWithUrl => info("compare.open_url", "Compare with URL…", None),
+            Self::CloseComparison => info("compare.close", "Close comparison", None),
+            Self::ToggleLayer(CloudSlot::A) => {
+                info("layers.toggle_a", "Show or hide cloud A", None)
+            }
+            Self::ToggleLayer(CloudSlot::B) => {
+                info("layers.toggle_b", "Show or hide cloud B", None)
+            }
             Self::SetMode(Mode::Explore) => info("mode.explore", "Explore mode", None),
             Self::SetMode(Mode::Subcloud) => info("mode.subcloud", "Return to the subcloud", None),
             Self::SubcloudTool(ShapeKind::Line) => {
@@ -306,6 +337,11 @@ impl Command {
             Self::SetColorMode(ColorMode::Classification) => {
                 info("display.color_class", "Colour by classification", None)
             }
+            Self::SetColorMode(ColorMode::Difference) => info(
+                "display.color_difference",
+                "Colour by difference between the clouds",
+                None,
+            ),
             Self::SaveImage => info("export.save_image", "Save image…", command_key(Key::S)),
             Self::CopyCommandLine => info("export.copy_command", "Copy render command", None),
             Self::RetryFailedNodes => info("view.retry_failed_nodes", "Retry failed nodes", None),
@@ -438,6 +474,7 @@ mod tests {
     fn every_command() -> Vec<Command> {
         let mut commands = Command::all();
         commands.push(Command::OpenSource("site.copc.laz".to_owned()));
+        commands.push(Command::CompareSource("other.copc.laz".to_owned()));
         commands.push(Command::PreviewTheme("graphite-light"));
         commands.push(Command::SetTheme("graphite-light"));
         commands.extend(
@@ -499,6 +536,21 @@ mod tests {
     #[test]
     fn from_id_should_not_find_open_source() {
         assert_eq!(Command::from_id("file.open_source"), None);
+        assert_eq!(Command::from_id("compare.open_source"), None);
+    }
+
+    #[test]
+    fn the_palette_should_list_the_comparison_commands() {
+        for id in [
+            "compare.open",
+            "compare.open_url",
+            "compare.close",
+            "layers.toggle_a",
+            "layers.toggle_b",
+        ] {
+            let command = Command::from_id(id).unwrap_or_else(|| panic!("no command {id}"));
+            assert!(in_palette(&command), "{id} isn't listed");
+        }
     }
 
     #[test]
