@@ -50,6 +50,67 @@ pub fn palette() -> [[f32; 4]; 256] {
     })
 }
 
+/// Which of the 256 LAS classes are drawn when colouring by classification:
+/// one bit per class. The default draws them all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClassMask([u32; 8]);
+
+impl Default for ClassMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl ClassMask {
+    /// Every class drawn.
+    pub const ALL: Self = Self([u32::MAX; 8]);
+    /// No class drawn.
+    pub const NONE: Self = Self([0; 8]);
+
+    /// Every class drawn but `hidden`.
+    pub fn hiding(hidden: impl IntoIterator<Item = u8>) -> Self {
+        let mut mask = Self::ALL;
+        for class in hidden {
+            mask.set(class, false);
+        }
+        mask
+    }
+
+    /// Whether `class` is drawn.
+    pub fn shows(self, class: u8) -> bool {
+        let (word, bit) = Self::at(class);
+        self.0[word] & bit != 0
+    }
+
+    /// Draws `class` if `shown`, else hides it.
+    pub fn set(&mut self, class: u8, shown: bool) {
+        let (word, bit) = Self::at(class);
+        if shown {
+            self.0[word] |= bit;
+        } else {
+            self.0[word] &= !bit;
+        }
+    }
+
+    /// The classes hidden, in order.
+    pub fn hidden(self) -> impl Iterator<Item = u8> {
+        (0..=u8::MAX).filter(move |&class| !self.shows(class))
+    }
+
+    /// [`palette`] with each class's fourth component 1 if it's drawn and
+    /// 0 if it's hidden, for the point shader to drop hidden classes.
+    pub fn apply(self, palette: &[[f32; 4]; 256]) -> [[f32; 4]; 256] {
+        std::array::from_fn(|class| {
+            let [r, g, b, _] = palette[class];
+            [r, g, b, if self.shows(class as u8) { 1.0 } else { 0.0 }]
+        })
+    }
+
+    fn at(class: u8) -> (usize, u32) {
+        (usize::from(class / 32), 1 << (class % 32))
+    }
+}
+
 /// A fully saturated, fairly light colour at `turns` around the hue circle.
 fn hue(turns: f32) -> [f32; 3] {
     let channel = |offset: f32| {
@@ -69,6 +130,41 @@ mod tests {
         assert_eq!(name(2), "Ground");
         assert_eq!(name(40), "Reserved 40");
         assert_eq!(name(200), "User class 200");
+    }
+
+    #[test]
+    fn class_mask_should_show_every_class_by_default() {
+        let mask = ClassMask::default();
+        assert_eq!(mask, ClassMask::ALL);
+        assert!((0..=u8::MAX).all(|class| mask.shows(class)));
+        assert_eq!(mask.hidden().count(), 0);
+        assert!((0..=u8::MAX).all(|class| !ClassMask::NONE.shows(class)));
+    }
+
+    #[test]
+    fn class_mask_should_hide_and_show_classes_one_by_one() {
+        // At the edges of the words the bits are kept in.
+        let hidden = [0, 2, 31, 32, 63, 64, 255];
+        let mut mask = ClassMask::hiding(hidden);
+        assert_ne!(mask, ClassMask::ALL);
+        assert_eq!(mask.hidden().collect::<Vec<_>>(), hidden);
+        assert!(mask.shows(1) && mask.shows(33) && mask.shows(254));
+        mask.set(31, true);
+        mask.set(2, false);
+        assert!(mask.shows(31) && !mask.shows(2));
+        for class in hidden {
+            mask.set(class, true);
+        }
+        assert_eq!(mask, ClassMask::ALL);
+    }
+
+    #[test]
+    fn class_mask_should_zero_the_palette_alpha_of_hidden_classes() {
+        let colors = ClassMask::hiding([2, 200]).apply(&palette());
+        assert_eq!(colors[2][3], 0.0);
+        assert_eq!(colors[200][3], 0.0);
+        assert_eq!(colors[3][3], 1.0);
+        assert_eq!(colors[2][..3], palette()[2][..3], "the colour is kept");
     }
 
     #[test]

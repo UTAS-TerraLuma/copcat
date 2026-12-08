@@ -4,6 +4,7 @@
 use eframe::egui;
 
 use crate::camera::OrbitCamera;
+use crate::classification::ClassMask;
 use crate::cloud::PerCloud;
 use crate::difference::DifferenceStyle;
 use crate::gizmo;
@@ -82,18 +83,20 @@ pub(crate) fn point_style(
         clip,
         background: theme.viewport_background(),
         difference: clouds.difference(settings, pixels_per_point, theme),
+        classes: settings.class_filter(),
     }
 }
 
 /// Point style for the subcloud map: its own size and shading from `map`,
 /// whatever the 3D view's are, coloured like the 3D view (`color`, or
-/// `difference` if set). Nothing is clipped: the map shows the whole cloud
-/// around the subcloud.
+/// `difference` if set, drawing the same `classes`). Nothing is clipped: the
+/// map shows the whole cloud around the subcloud.
 pub(crate) fn map_point_style(
     map: &MapStyleSettings,
     color: PerCloud<PointColor>,
     height: PerCloud<HeightKind>,
     difference: Option<DifferenceStyle>,
+    classes: ClassMask,
     pixels_per_point: f32,
     theme: &Theme,
 ) -> PointStyle {
@@ -110,6 +113,7 @@ pub(crate) fn map_point_style(
         clip: None,
         background: theme.viewport_background(),
         difference,
+        classes,
     }
 }
 
@@ -122,6 +126,7 @@ impl Scene<'_> {
             clouds.point_colors(self.settings.color_mode),
             clouds.heights(),
             clouds.difference(self.settings, pixels_per_point, self.theme),
+            self.settings.class_filter(),
             pixels_per_point,
             self.theme,
         )
@@ -349,6 +354,7 @@ mod tests {
             PerCloud::both(PointColor::Classification),
             PerCloud::both(HeightKind::Elevation),
             None,
+            ClassMask::ALL,
             2.0,
             &Theme::default(),
         )

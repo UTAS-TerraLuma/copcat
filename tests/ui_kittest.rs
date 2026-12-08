@@ -50,6 +50,36 @@ fn text_after(harness: &Harness<'_, impl eframe::App>, name: &str) -> Option<Str
     value_after(harness, name).map(|(text, _)| text)
 }
 
+/// The checkbox for LAS class `name` (as "2 Ground") in Colour by
+/// classification's list.
+fn class_checkbox<'h>(
+    harness: &'h Harness<'_, impl eframe::App>,
+    name: &str,
+) -> egui_kittest::Node<'h> {
+    harness
+        .query_all_by_role(egui::accesskit::Role::CheckBox)
+        .find(|node| {
+            node.accesskit_node()
+                .label()
+                .is_some_and(|label| label.ends_with(name))
+        })
+        .unwrap_or_else(|| panic!("no checkbox for class {name}"))
+}
+
+fn ticked(node: &egui_kittest::Node<'_>) -> bool {
+    node.accesskit_node().data().toggled() == Some(egui::accesskit::Toggled::True)
+}
+
+/// Picks `mode` from the Colour drop-down.
+fn choose_colour(harness: &mut Harness<'_, impl eframe::App>, mode: &str) {
+    colour(harness).scroll_to_me();
+    harness.run_ok();
+    colour(harness).click();
+    harness.run_ok();
+    harness.get_by_label(mode).click();
+    harness.run_ok();
+}
+
 /// The Colour drop-down.
 fn colour<'h>(harness: &'h Harness<'_, impl eframe::App>) -> egui_kittest::Node<'h> {
     harness
@@ -163,4 +193,33 @@ fn viewer_should_load_the_fixture_and_draw_it() {
     }
 
     common::snapshot(&mut harness, "viewer_fixture_top_class");
+
+    // Untick Ground in the list of classes: its points go, leaving the
+    // building, hedge and trees over the background.
+    assert!(ticked(&class_checkbox(&harness, "2 Ground")));
+    class_checkbox(&harness, "2 Ground").click();
+    harness.run_ok();
+    harness.remove_cursor();
+    harness.run_ok();
+    assert!(!ticked(&class_checkbox(&harness, "2 Ground")));
+    common::snapshot(&mut harness, "viewer_fixture_top_class_no_ground");
+
+    // Another colour mode draws every class, and coming back to Class
+    // remembers what was hidden.
+    choose_colour(&mut harness, "Height");
+    assert!(
+        harness
+            .query_all_by_role(egui::accesskit::Role::CheckBox)
+            .all(|node| !node
+                .accesskit_node()
+                .label()
+                .is_some_and(|label| label.ends_with("2 Ground"))),
+        "the class list shows only while colouring by class"
+    );
+    choose_colour(&mut harness, "Class");
+    assert!(!ticked(&class_checkbox(&harness, "2 Ground")));
+    // All shows every class again.
+    harness.get_by_label("All").click();
+    harness.run_ok();
+    assert!(ticked(&class_checkbox(&harness, "2 Ground")));
 }

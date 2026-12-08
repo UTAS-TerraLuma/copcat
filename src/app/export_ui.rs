@@ -335,6 +335,7 @@ pub(crate) fn render_args(
                 ColorMode::Difference => ColorArg::Difference,
             },
             difference_tolerance: settings.difference.tolerance_px * pixels_per_point,
+            hide_class: settings.class_filter().hidden().collect(),
             difference_depth: settings
                 .difference
                 .depth_enabled

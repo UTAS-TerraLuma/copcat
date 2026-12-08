@@ -34,7 +34,7 @@ use glam::{Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::camera::{OrbitCamera, Projection};
-use crate::classification;
+use crate::classification::{self, ClassMask};
 use crate::cloud::{CloudSlot, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
 use crate::heights::{HeightKind, PerHeight};
@@ -73,7 +73,8 @@ struct Uniforms {
     /// `(centre x, centre y, radius, on)`: when `on` is positive, points are
     /// only drawn inside this circle on the ground too.
     clip_circle: [f32; 4],
-    /// RGB (plus padding) for each LAS class.
+    /// RGB for each LAS class, then 1 if it's drawn or 0 if it's hidden
+    /// ([`PointStyle::classes`]).
     class_colors: [[f32; 4]; 256],
 }
 
@@ -460,6 +461,11 @@ pub struct PointStyle {
     /// Colour by where the two clouds differ on screen instead of by
     /// `color`. `None` draws each cloud's points in their own colours.
     pub difference: Option<DifferenceStyle>,
+    /// The classes drawn by clouds coloured by [`PointColor::Classification`],
+    /// for both clouds alike; points of the others aren't drawn at all, so
+    /// they leave no depth for eye-dome lighting or survey markers either.
+    /// Clouds coloured otherwise draw every class.
+    pub classes: ClassMask,
 }
 
 /// An RGBA image read back from the GPU, rows top to bottom.
@@ -1413,7 +1419,7 @@ impl PointRenderer {
         }
         // Before the line pass, which discards the depth.
         let probing =
-            self.read_depth_under_probes(&mut encoder, viewport, &target, &drawable, style.height);
+            self.read_depth_under_probes(&mut encoder, viewport, &target, &drawable, style);
 
         if let Some(line_buffer) = self.lines.as_ref().filter(|_| !lines.is_empty()) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1495,7 +1501,7 @@ impl PointRenderer {
         viewport: &mut Viewport,
         target: &RenderTarget,
         drawable: &[NodeId],
-        heights: PerCloud<HeightKind>,
+        style: &PointStyle,
     ) -> bool {
         let probes = &mut viewport.probes;
         if !probes.in_flight.is_empty() {
@@ -1509,7 +1515,7 @@ impl PointRenderer {
             probes.last_asked = None;
             return false;
         }
-        let asked = probes_signature(&probes.wanted, drawable, heights);
+        let asked = probes_signature(&probes.wanted, drawable, style);
         if probes.last_asked == Some(asked) {
             return false;
         }
@@ -1837,7 +1843,7 @@ impl PointRenderer {
             adaptive,
             clip_planes,
             clip_circle,
-            class_colors: self.class_colors,
+            class_colors: style.classes.apply(&self.class_colors),
         };
         let queue = &self.queue;
         queue.write_buffer(&viewport.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -2025,20 +2031,16 @@ impl PointRenderer {
     }
 }
 
-/// Tells one set of probes, drawn nodes (of either cloud) and heights they're
-/// drawn at from another, so the same question isn't asked of the GPU every
-/// frame of a still view.
-fn probes_signature(
-    probes: &[DepthProbe],
-    drawable: &[NodeId],
-    heights: PerCloud<HeightKind>,
-) -> u64 {
+/// Tells one set of probes, drawn nodes (of either cloud), heights they're
+/// drawn at and classes hidden from another, so the same question isn't
+/// asked of the GPU every frame of a still view.
+fn probes_signature(probes: &[DepthProbe], drawable: &[NodeId], style: &PointStyle) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for probe in probes {
         (probe.key, probe.pixel, probe.depth.to_bits()).hash(&mut hasher);
     }
     drawable.hash(&mut hasher);
-    (heights.a, heights.b).hash(&mut hasher);
+    (style.height.a, style.height.b, style.classes).hash(&mut hasher);
     hasher.finish()
 }
 

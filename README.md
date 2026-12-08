@@ -92,6 +92,21 @@ Two keyboard shortcuts get you everywhere else:
 In either, Up and Down move through the list, Enter chooses, and Esc goes back a level
 or closes. See [docs/commands.md](docs/commands.md) for every command.
 
+## Colouring by classification
+
+**Colour: Class** under **Rendering** colours each point by its LAS class, and lists
+the classes found in the points loaded so far (in either cloud, when comparing), each
+with a checkbox, its colour and its name. Untick a class to hide its points, such as
+noise or the ground under the trees; **All** and **None** tick or untick every class.
+Hidden points aren't drawn at all, so they don't shade their neighbours with eye-dome
+lighting or hide survey points either. The same classes are hidden in every view, for
+every cloud, and in saved images. Other colour modes draw every class; switch back to
+Class and the same classes are hidden again. The ticks last until the viewer closes:
+they aren't saved in the settings files.
+
+`copcat render --color classification --hide-class 7,18` does the same (the classes
+comma-separated, or the flag repeated), and **Copy as command** writes it.
+
 ## Comparing two clouds
 
 With a cloud open, **File > Compare with file…** or **Compare with URL…** opens a

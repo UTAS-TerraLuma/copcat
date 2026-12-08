@@ -5,6 +5,7 @@
 //! [`LodSettings`] and [`EdlSettings`] are defined beside the code that uses
 //! them (the command line shares them) and re-exported here.
 
+use crate::classification::ClassMask;
 pub(crate) use crate::lod::LodSettings;
 use crate::renderer::AdaptiveSize;
 pub(crate) use crate::renderer::EdlSettings;
@@ -32,6 +33,10 @@ pub(crate) struct ViewSettings {
     /// Preferred colouring. RGB falls back to height for files without
     /// colour, and Difference without two clouds shown.
     pub(crate) color_mode: ColorMode,
+    /// The classes drawn while colouring by classification; the rest are
+    /// hidden. Kept while another colour mode draws every class. For this
+    /// session only: not read from or saved to the settings files.
+    pub(crate) shown_classes: ClassMask,
     /// How the Difference colouring matches the clouds' points.
     pub(crate) difference: DifferenceSettings,
     pub(crate) edl_enabled: bool,
@@ -46,6 +51,7 @@ impl Default for ViewSettings {
             adaptive_size: AdaptiveSizeSettings::default(),
             point_size: 2.0,
             color_mode: ColorMode::default(),
+            shown_classes: ClassMask::ALL,
             difference: DifferenceSettings::default(),
             edl_enabled: true,
             edl: EdlSettings::default(),
@@ -55,6 +61,16 @@ impl Default for ViewSettings {
 }
 
 impl ViewSettings {
+    /// The classes to draw: [`Self::shown_classes`] while colouring by
+    /// classification, and every class otherwise.
+    pub(crate) fn class_filter(&self) -> ClassMask {
+        if self.color_mode == ColorMode::Classification {
+            self.shown_classes
+        } else {
+            ClassMask::ALL
+        }
+    }
+
     /// The level of detail to load for a view at `pixels_per_point`. In
     /// Adaptive mode, no finer than points can be drawn: the smallest size
     /// sets how close together they're worth loading.
@@ -254,6 +270,24 @@ mod tests {
         let view = Settings::default().view;
         assert_eq!(view.color_mode, ColorMode::Rgb);
         assert!(view.edl_enabled);
+    }
+
+    #[test]
+    fn class_filter_should_hide_classes_only_while_colouring_by_class() {
+        let mut view = ViewSettings {
+            shown_classes: ClassMask::hiding([2]),
+            ..ViewSettings::default()
+        };
+        for mode in ColorMode::ALL {
+            view.color_mode = mode;
+            let expected = if mode == ColorMode::Classification {
+                ClassMask::hiding([2])
+            } else {
+                ClassMask::ALL
+            };
+            assert_eq!(view.class_filter(), expected, "{mode:?}");
+        }
+        assert_eq!(view.shown_classes, ClassMask::hiding([2]), "kept");
     }
 
     #[test]

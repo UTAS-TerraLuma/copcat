@@ -295,6 +295,60 @@ fn top_view_should_show_the_site_the_right_way_up() {
     assert_matches_golden("top_classification", &image);
 }
 
+/// The same top view with the ground (class 2) hidden: the building and
+/// trees stay where they were, in their colours, and nothing ground-brown is
+/// drawn, so open ground shows the background.
+#[test]
+fn hiding_a_class_should_leave_out_its_points() {
+    let flags = [
+        "--view",
+        "top",
+        "--color",
+        "classification",
+        "--no-edl",
+        "--point-size",
+        "3",
+    ];
+    let Some(all) = render("top_classification_all", &flags) else {
+        return;
+    };
+    let hidden = [&flags[..], &["--hide-class", "2"]].concat();
+    let Some(image) = render("top_classification_no_ground", &hidden) else {
+        return;
+    };
+    let background = background(&image);
+    let (all_count, [x0, y0, x1, y1]) = drawn(&all);
+    let (count, _) = drawn(&image);
+    // The ground is most of the site.
+    assert!(count * 3 < all_count, "{count} of {all_count} pixels drawn");
+
+    let ground = [163, 120, 77];
+    let brown = (0..image.height)
+        .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let pixel = image.at(x, y);
+            (0..3).all(|c| pixel[c].abs_diff(ground[c]) <= 12)
+        })
+        .count();
+    assert_eq!(brown, 0, "ground-coloured pixels drawn");
+
+    // Where the unfiltered render puts the site, as the camera frames the
+    // whole cloud either way.
+    let pixel_at = |east: f64, north: f64| -> [u8; 3] {
+        let (w, h) = (f64::from(x1 - x0), f64::from(y1 - y0));
+        let x = f64::from(x0) + east / 100.0 * w;
+        let y = f64::from(y1) - north / 60.0 * h;
+        image.at(x as u32, y as u32)
+    };
+    let [r, g, b] = pixel_at(21.0, 44.0);
+    assert!(r > g + 40 && r > b + 40, "building at ({r}, {g}, {b})");
+    let [r, g, b] = pixel_at(80.0, 15.0);
+    assert!(g > r + 20 && g > b + 10, "tree at ({r}, {g}, {b})");
+    assert_eq!(pixel_at(20.0, 10.0), background, "open ground");
+
+    assert_matches_golden("top_classification_no_ground", &image);
+}
+
 /// From the east, a little above, coloured by height: the trees (south,
 /// on the left from here) reach higher than anything else.
 #[test]

@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::classification;
+use crate::classification::{self, ClassMask};
 use crate::config::ranges;
 use crate::difference::{Difference, DifferenceColors};
 use crate::format::{file_name, format_count};
@@ -23,7 +23,7 @@ pub(crate) struct CloudFacts {
     /// if not.
     pub(crate) has_rgb: bool,
     /// The classes seen so far in either cloud, for Colour by
-    /// classification's legend.
+    /// classification's list of classes to show.
     pub(crate) classes_seen: [bool; 256],
     /// The file names of A and B, once a second cloud is open to compare.
     pub(crate) names: Option<PerCloud<String>>,
@@ -109,7 +109,7 @@ pub(crate) fn rendering_ui(
     if settings.color_mode == ColorMode::Classification
         && let Some(cloud) = cloud
     {
-        class_legend_ui(ui, &cloud.classes_seen);
+        class_list_ui(ui, &mut settings.shown_classes, &cloud.classes_seen);
     }
     if settings.color_mode == ColorMode::Difference {
         difference_ui(ui, settings, cloud, difference_colors);
@@ -388,21 +388,59 @@ fn difference_legend_ui(ui: &mut egui::Ui, cloud: Option<&CloudFacts>, colors: D
     });
 }
 
-/// A swatch and name for each class seen so far, in the control column
-/// under the Colour drop-down.
-fn class_legend_ui(ui: &mut egui::Ui, classes_seen: &[bool; 256]) {
+/// A checkbox, swatch and name for each class seen so far, in the control
+/// column under the Colour drop-down: unticking one hides its points, while
+/// colouring by class. All and None tick or untick every class, seen or not.
+fn class_list_ui(ui: &mut egui::Ui, shown: &mut ClassMask, classes_seen: &[bool; 256]) {
     prop_control(ui, "class_legend", |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new("All").small())
+                .on_hover_text("Show every class")
+                .clicked()
+            {
+                *shown = ClassMask::ALL;
+            }
+            if ui
+                .add(egui::Button::new("None").small())
+                .on_hover_text("Hide every class")
+                .clicked()
+            {
+                *shown = ClassMask::NONE;
+            }
+        });
         for class in (0..=u8::MAX).filter(|&class| classes_seen[usize::from(class)]) {
-            let [r, g, b] = classification::color(class);
-            // Only the swatch is coloured: dark classes would be hard to read.
-            ui.horizontal(|ui| {
-                ui.colored_label(legend_color([r, g, b, 1.0]), "■");
-                ui.add(
-                    egui::Label::new(format!("{class} {}", classification::name(class))).truncate(),
-                );
-            });
+            let mut ticked = shown.shows(class);
+            let label = class_label(ui, class);
+            if ui
+                .checkbox(&mut ticked, label)
+                .on_hover_text("Untick to hide this class's points")
+                .changed()
+            {
+                shown.set(class, ticked);
+            }
         }
-    });
+    })
+}
+
+/// A class's swatch, then its number and name. Only the swatch is coloured:
+/// dark classes would be hard to read.
+fn class_label(ui: &egui::Ui, class: u8) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let [r, g, b] = classification::color(class);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "■",
+        0.0,
+        egui::TextFormat::simple(font.clone(), legend_color([r, g, b, 1.0])),
+    );
+    job.append(
+        &format!(" {class} {}", classification::name(class)),
+        0.0,
+        // Filled in with the checkbox's own text colour.
+        egui::TextFormat::simple(font, egui::Color32::PLACEHOLDER),
+    );
+    job
 }
 
 #[cfg(test)]

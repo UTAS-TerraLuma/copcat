@@ -1,7 +1,7 @@
 // Draws each point as a screen-space quad (6 vertices, one instance per point),
 // trimmed to a circle in the fragment shader. The vertex entry point picks the
 // colour: `vs_height` (viridis ramp on Z), `vs_rgb` (the file's colours) or
-// `vs_class` (a colour per LAS class). The `_lifted` variants draw each point
+// `vs_class` (a colour per LAS class, dropping hidden classes). The `_lifted` variants draw each point
 // at a height from a separate buffer (one read from an extra dimension)
 // instead of its Z.
 
@@ -27,7 +27,8 @@ struct Uniforms {
     // Points must also be inside this circle on the ground when w > 0:
     // (centre x, centre y, radius, on).
     clip_circle: vec4<f32>,
-    // RGB for each LAS class; w is padding.
+    // RGB for each LAS class; w is 1 if the class is drawn, 0 if it's
+    // hidden (only colouring by class hides any).
     class_colors: array<vec4<f32>, 256>,
 };
 
@@ -137,7 +138,11 @@ fn class_vertex(
     in_octree: vec3<f32>,
     classification: u32,
 ) -> VertexOutput {
-    return point_vertex(vertex_index, position, in_octree, u.class_colors[classification].rgb);
+    let entry = u.class_colors[min(classification, 255u)];
+    if entry.w <= 0.0 {
+        return dropped();
+    }
+    return point_vertex(vertex_index, position, in_octree, entry.rgb);
 }
 
 // The point's diameter in pixels, when its clip-space w is `w`. Must match
@@ -175,13 +180,11 @@ fn point_vertex(
     );
     let corner = corners[vertex_index];
 
-    var out: VertexOutput;
     if is_clipped(position) {
-        // Put all 6 vertices at one spot outside clip space, so the quad has
-        // no area and the GPU drops it.
-        out.clip_position = vec4(2.0, 2.0, 2.0, 1.0);
-        return out;
+        return dropped();
     }
+
+    var out: VertexOutput;
 
     let center = u.view_proj * vec4(position, 1.0);
     // Offset in NDC so the quad is the diameter in pixels whatever the depth.
@@ -191,6 +194,14 @@ fn point_vertex(
     out.clip_position = vec4(center.xy + offset, center.zw);
     out.corner = corner;
     out.color = color;
+    return out;
+}
+
+// A vertex of a point that isn't drawn: all 6 at one spot outside clip
+// space, so the quad has no area and the GPU drops it.
+fn dropped() -> VertexOutput {
+    var out: VertexOutput;
+    out.clip_position = vec4(2.0, 2.0, 2.0, 1.0);
     return out;
 }
 

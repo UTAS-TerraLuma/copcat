@@ -12,6 +12,7 @@ use eframe::egui;
 use eframe::egui_wgpu::wgpu;
 
 use crate::camera::{OrbitCamera, Projection, ViewPreset};
+use crate::classification::ClassMask;
 use crate::cloud::{CloudInfo, CloudSlot, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
 use crate::format::format_count;
@@ -106,6 +107,10 @@ pub struct StyleArgs {
     /// behind.
     #[arg(long, value_name = "METRES")]
     pub difference_depth: Option<f32>,
+    /// With --color classification: don't draw points of these LAS classes,
+    /// such as `--hide-class 7,18` for noise. Comma-separated or repeated.
+    #[arg(long, value_name = "CLASSES", value_delimiter = ',')]
+    pub hide_class: Vec<u8>,
     /// Which height to draw points at. Defaults to the one in Z. --target's
     /// Z is in this height too.
     #[arg(long, value_enum)]
@@ -329,6 +334,16 @@ impl StyleArgs {
                     colors: theme.difference_colors(),
                 }
             }),
+            classes: self.classes(),
+        }
+    }
+
+    /// The classes to draw: all but --hide-class when colouring by
+    /// classification, and every class otherwise, as in the viewer.
+    fn classes(&self) -> ClassMask {
+        match self.color {
+            ColorArg::Classification => ClassMask::hiding(self.hide_class.iter().copied()),
+            _ => ClassMask::ALL,
         }
     }
 }
@@ -387,6 +402,10 @@ impl RenderArgs {
             if let Some(depth) = style.difference_depth {
                 parts.push(format!("--difference-depth {depth:.3}"));
             }
+        }
+        if style.color == ColorArg::Classification && !style.hide_class.is_empty() {
+            let classes: Vec<String> = style.hide_class.iter().map(u8::to_string).collect();
+            parts.push(format!("--hide-class {}", classes.join(",")));
         }
         let mode = style.size_mode();
         parts.push(format!("--point-size-mode {}", value_name(mode)));
@@ -761,6 +780,7 @@ mod tests {
                 color: ColorArg::Difference,
                 difference_tolerance: 3.5,
                 difference_depth: Some(0.25),
+                hide_class: vec![7, 18],
                 z: Some(HeightKind::AboveGround),
                 point_size_mode: Some(PointSizeArg::Adaptive),
                 point_size: Some(3.0),
@@ -892,6 +912,54 @@ mod tests {
         assert_eq!(style.point_style(colors, heights, false).difference, None);
         let height = parse(&["--color", "height"]);
         assert_eq!(height.point_style(colors, heights, true).difference, None);
+    }
+
+    #[test]
+    fn hide_class_should_hide_classes_only_when_colouring_by_class() {
+        let colors = PerCloud::both(PointColor::Classification);
+        let heights = PerCloud::both(HeightKind::Elevation);
+        let class = parse(&[
+            "--color",
+            "classification",
+            "--hide-class",
+            "2,7",
+            "--hide-class",
+            "18",
+        ]);
+        assert_eq!(class.hide_class, [2, 7, 18]);
+        assert_eq!(
+            class.point_style(colors, heights, false).classes,
+            ClassMask::hiding([2, 7, 18])
+        );
+        let rgb = parse(&["--color", "rgb", "--hide-class", "2"]);
+        assert_eq!(
+            rgb.point_style(colors, heights, false).classes,
+            ClassMask::ALL
+        );
+    }
+
+    #[test]
+    fn command_line_should_round_trip_hidden_classes_when_colouring_by_class() {
+        let argv = [
+            "copcat",
+            "in.copc.laz",
+            "-o",
+            "out.png",
+            "--color",
+            "classification",
+        ];
+        let mut args = Cli::try_parse_from(argv).unwrap().render;
+        assert!(!args.command_line().contains("--hide-class"));
+        args.style.hide_class = vec![2, 18];
+        let line = args.command_line();
+        assert!(line.contains("--hide-class 2,18"), "{line}");
+        let words = line.replace('"', "");
+        let parsed = Cli::try_parse_from(words.split_whitespace().skip(1))
+            .unwrap()
+            .render;
+        assert_eq!(parsed.style.hide_class, [2, 18]);
+        args.style.color = ColorArg::Height;
+        assert!(!args.command_line().contains("--hide-class"));
     }
 
     #[test]
