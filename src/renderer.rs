@@ -1,15 +1,21 @@
 //! Renders point cloud nodes into an offscreen texture that egui displays as an image.
 //!
-//! Each frame runs up to three passes into the same colour texture:
+//! Each frame runs up to four passes into the same colour texture:
 //! 1. points (colour + depth),
 //! 2. eye-dome lighting, which reads that depth and darkens the colour,
-//! 3. debug lines, depth-tested against the points but not shaded by EDL.
+//! 3. survey point markers that the cloud may hide, depth-tested against the
+//!    points but not shaded by EDL; then the depth under each is read into
+//!    a small texture of its own, and back to the CPU a frame or so later
+//!    (see [`Viewport::set_markers`]),
+//! 4. debug lines, depth-tested against the points but not shaded by EDL.
 //!
 //! The same passes can also run without a window (see [`PointRenderer::headless`])
 //! and be read back as an image with [`PointRenderer::capture`].
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use copc_streaming::VoxelKey;
 use eframe::egui;
@@ -179,6 +185,65 @@ pub struct LineVertex {
     pub color: [f32; 4],
 }
 
+/// One disc drawn by the marker pass. Must match `markers.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MarkerDisc {
+    /// In local coordinates, already pulled towards the camera by however
+    /// much the cloud may cover it and still not hide it.
+    pub position: [f32; 3],
+    /// In physical pixels.
+    pub diameter_px: f32,
+    /// Straight (not premultiplied) RGBA, as sRGB bytes.
+    pub color: [u8; 4],
+}
+
+/// A question for the depth the points left at one pixel: is the marker
+/// `key` at `depth` (normalised device depth, 0 near to 1 far) in front of
+/// them there? Answered a frame or so later by [`Viewport::marker_visible`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthProbe {
+    pub key: u64,
+    /// In the target's physical pixels, from its top left.
+    pub pixel: [u32; 2],
+    pub depth: f32,
+}
+
+/// Probes to a row of the texture they're read into (see `probes.wgsl`):
+/// one 4-byte depth each, so a row is the 256 bytes a texture copy's rows
+/// must be a multiple of.
+const PROBES_PER_ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4;
+const PROBE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+
+/// One probe's vertex in `probes.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ProbeVertex {
+    /// The centre of its texel, in NDC.
+    texel: [f32; 2],
+    pixel: [u32; 2],
+}
+
+/// The vertices that read `probes` into a texture `rows` tall, in order,
+/// [`PROBES_PER_ROW`] to a row.
+fn probe_vertices(probes: &[DepthProbe], rows: u32) -> Vec<ProbeVertex> {
+    probes
+        .iter()
+        .enumerate()
+        .map(|(index, probe)| {
+            let index = index as u32;
+            let (column, row) = (index % PROBES_PER_ROW, index / PROBES_PER_ROW);
+            ProbeVertex {
+                texel: [
+                    (column as f32 + 0.5) / PROBES_PER_ROW as f32 * 2.0 - 1.0,
+                    1.0 - (row as f32 + 0.5) / rows as f32 * 2.0,
+                ],
+                pixel: probe.pixel,
+            }
+        })
+        .collect()
+}
+
 /// The 12 edges of a box as 24 line-list vertices.
 pub fn box_lines(min: Vec3, max: Vec3, color: [f32; 4]) -> impl Iterator<Item = LineVertex> {
     // Corner `i` takes max on the axes whose bit is set: 1 = X, 2 = Y, 4 = Z.
@@ -340,6 +405,12 @@ pub struct PointRenderer {
     class_lifted_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     edl_pipeline: wgpu::RenderPipeline,
+    marker_pipeline: wgpu::RenderPipeline,
+    /// Reads the depth under markers; see `probes.wgsl`.
+    probe_pipeline: wgpu::RenderPipeline,
+    /// For the markers and probes to read the points' depth. Its bind group
+    /// holds the depth texture, so it's rebuilt with the render target.
+    depth_read_bind_group_layout: wgpu::BindGroupLayout,
     /// Kept to build each viewport's bind group.
     bind_group_layout: wgpu::BindGroupLayout,
     /// Per-node uniforms, bound at a dynamic offset for each draw.
@@ -382,6 +453,63 @@ pub struct Viewport {
     /// The target's colour texture as egui knows it. Kept across rebuilt
     /// targets, so the id egui is drawing stays valid.
     texture_id: Option<egui::TextureId>,
+    /// Markers for the next draw, in drawing order; see [`Viewport::set_markers`].
+    markers: Vec<MarkerDisc>,
+    marker_buffer: Option<GrowingBuffer>,
+    probes: Probes,
+}
+
+/// The depth read back under markers, to tell which the cloud hides.
+#[derive(Default)]
+struct Probes {
+    /// Asked for the next draw.
+    wanted: Vec<DepthProbe>,
+    /// Read into `texture`, copied to `readback` and waiting for it to be
+    /// mapped, if any.
+    in_flight: Vec<DepthProbe>,
+    vertices: Option<GrowingBuffer>,
+    /// [`PROBES_PER_ROW`] wide, and how many rows tall.
+    texture: Option<(wgpu::Texture, u32)>,
+    /// As many rows as `texture`.
+    readback: Option<wgpu::Buffer>,
+    /// Set by the map callback once `readback` can be read.
+    mapped: Arc<AtomicBool>,
+    /// What the last probes copied were asked under (the probes and the
+    /// nodes drawn), so a still frame doesn't probe again.
+    last_asked: Option<u64>,
+    /// The answers: whether each marker was in front of the points.
+    visible: HashMap<u64, bool>,
+}
+
+/// A buffer reused across frames, grown when needed.
+struct GrowingBuffer {
+    buffer: wgpu::Buffer,
+    /// In items, not bytes.
+    capacity: usize,
+}
+
+impl Viewport {
+    /// Draws `discs` in the next draw, after eye-dome lighting, hidden where
+    /// the points are in front of them, and reads back the points' depth
+    /// under each of `probes` to answer [`Viewport::marker_visible`] once
+    /// the GPU is done. Nothing is drawn or copied for empty lists, so a view
+    /// without markers renders as it always has.
+    pub fn set_markers(&mut self, discs: Vec<MarkerDisc>, probes: Vec<DepthProbe>) {
+        self.markers = discs;
+        self.probes.wanted = probes;
+    }
+
+    /// Whether the marker `key` was in front of the points when last probed:
+    /// `None` until an answer has come back.
+    pub fn marker_visible(&self, key: u64) -> Option<bool> {
+        self.probes.visible.get(&key).copied()
+    }
+
+    /// Whether probes are still on the GPU, so another frame will bring
+    /// their answers.
+    pub fn is_probing(&self) -> bool {
+        !self.probes.in_flight.is_empty()
+    }
 }
 
 struct NodeBuffer {
@@ -419,6 +547,8 @@ struct RenderTarget {
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     edl_bind_group: wgpu::BindGroup,
+    /// `depth`, for the markers and their probes.
+    depth_read_bind_group: wgpu::BindGroup,
     /// Whether `Viewport::texture_id` points at this target's colour yet.
     registered: bool,
 }
@@ -631,6 +761,93 @@ impl PointRenderer {
             },
         );
 
+        // The points' depth, for the markers and their probes to read.
+        let depth_read_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("depth_read_bind_group_layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    // As in the EDL pass.
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+
+        let marker_attributes =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4];
+        let marker_pipeline = create_pipeline(
+            device,
+            PipelineConfig {
+                label: "marker_pipeline",
+                layout: &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("marker_pipeline_layout"),
+                    bind_group_layouts: &[
+                        Some(&bind_group_layout),
+                        Some(&depth_read_bind_group_layout),
+                    ],
+                    immediate_size: 0,
+                }),
+                shader: &device.create_shader_module(wgpu::include_wgsl!("markers.wgsl")),
+                vertex_entry: "vs_main",
+                vertex_buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<MarkerDisc>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &marker_attributes,
+                })],
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                // The shader tests the depth itself, reading it round each
+                // pixel; drawn in order over each other.
+                depth: None,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            },
+        );
+
+        let probe_shader = device.create_shader_module(wgpu::include_wgsl!("probes.wgsl"));
+        let probe_attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32x2];
+        let probe_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("probe_pipeline"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("probe_pipeline_layout"),
+                    bind_group_layouts: &[Some(&depth_read_bind_group_layout)],
+                    immediate_size: 0,
+                }),
+            ),
+            vertex: wgpu::VertexState {
+                module: &probe_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<ProbeVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &probe_attributes,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::PointList,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &probe_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: PROBE_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             device: device.clone(),
             queue,
@@ -643,6 +860,9 @@ impl PointRenderer {
             class_lifted_pipeline,
             line_pipeline,
             edl_pipeline,
+            marker_pipeline,
+            probe_pipeline,
+            depth_read_bind_group_layout,
             bind_group_layout,
             node_bind_group_layout,
             node_stride,
@@ -679,6 +899,9 @@ impl PointRenderer {
             ),
             target: None,
             texture_id: None,
+            markers: Vec::new(),
+            marker_buffer: None,
+            probes: Probes::default(),
         }
     }
 
@@ -964,6 +1187,8 @@ impl PointRenderer {
             }
         }
         self.upload_lines(lines);
+        self.read_probes(viewport);
+        self.upload_markers(viewport);
         self.write_uniforms(viewport, size, camera, style);
         let drawable: Vec<VoxelKey> = visible
             .iter()
@@ -1052,6 +1277,28 @@ impl PointRenderer {
             pass.draw(0..3, 0..1);
         }
 
+        if let Some(marker_buffer) = viewport
+            .marker_buffer
+            .as_ref()
+            .filter(|_| !viewport.markers.is_empty())
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("marker_pass"),
+                color_attachments: &[Some(color_attachment(&target.color, wgpu::LoadOp::Load))],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &viewport.bind_group, &[]);
+            pass.set_bind_group(1, &target.depth_read_bind_group, &[]);
+            pass.set_pipeline(&self.marker_pipeline);
+            pass.set_vertex_buffer(0, marker_buffer.buffer.slice(..));
+            pass.draw(0..VERTICES_PER_POINT, 0..viewport.markers.len() as u32);
+        }
+        // Before the line pass, which discards the depth.
+        let probing = self.read_depth_under_probes(&mut encoder, viewport, &target, &drawable);
+
         if let Some(line_buffer) = self.lines.as_ref().filter(|_| !lines.is_empty()) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("line_pass"),
@@ -1077,7 +1324,185 @@ impl PointRenderer {
         // egui submits its own work later on the same queue, so this draw is
         // guaranteed to finish before egui samples the texture.
         self.queue.submit([encoder.finish()]);
+        if probing && let Some(readback) = &viewport.probes.readback {
+            let mapped = viewport.probes.mapped.clone();
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    if result.is_ok() {
+                        mapped.store(true, Ordering::Release);
+                    }
+                });
+        }
         viewport.target = Some(target);
+    }
+
+    /// Takes in the answers to the last probes, if the GPU has finished
+    /// with them.
+    fn read_probes(&self, viewport: &mut Viewport) {
+        let probes = &mut viewport.probes;
+        if probes.in_flight.is_empty() {
+            return;
+        }
+        // Runs the map callback if the copy is done, without waiting.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let Some(readback) = &probes.readback else {
+            return;
+        };
+        if !probes.mapped.swap(false, Ordering::Acquire) {
+            return;
+        }
+        {
+            let slice = readback.slice(..);
+            if let Ok(mapped) = slice.get_mapped_range() {
+                // Rows of PROBES_PER_ROW depths, end to end.
+                let depths: &[f32] = bytemuck::cast_slice(&mapped);
+                probes.visible = probes
+                    .in_flight
+                    .iter()
+                    .zip(depths)
+                    .map(|(probe, &points)| (probe.key, probe.depth <= points))
+                    .collect();
+            }
+        }
+        readback.unmap();
+        probes.in_flight.clear();
+    }
+
+    /// Reads the points' depth under each wanted probe into the probe
+    /// texture and copies that to the read-back buffer, unless the last
+    /// probes are still being read or nothing has changed since them.
+    /// Returns whether it read any.
+    fn read_depth_under_probes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &mut Viewport,
+        target: &RenderTarget,
+        drawable: &[VoxelKey],
+    ) -> bool {
+        let probes = &mut viewport.probes;
+        if !probes.in_flight.is_empty() {
+            return false;
+        }
+        let [width, height] = target.size;
+        probes
+            .wanted
+            .retain(|probe| probe.pixel[0] < width && probe.pixel[1] < height);
+        if probes.wanted.is_empty() {
+            probes.last_asked = None;
+            return false;
+        }
+        let asked = probes_signature(&probes.wanted, drawable);
+        if probes.last_asked == Some(asked) {
+            return false;
+        }
+        probes.last_asked = Some(asked);
+
+        let count = probes.wanted.len();
+        let rows = (count as u32).div_ceil(PROBES_PER_ROW);
+        if probes.texture.as_ref().is_none_or(|(_, have)| *have < rows) {
+            let rows = rows.next_power_of_two();
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("marker_probes"),
+                size: wgpu::Extent3d {
+                    width: PROBES_PER_ROW,
+                    height: rows,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: PROBE_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            probes.texture = Some((texture, rows));
+            probes.readback = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("marker_probes_readback"),
+                size: u64::from(rows) * u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+        }
+        let (texture, texture_rows) = probes.texture.as_ref().expect("made above");
+        let vertices = probe_vertices(&probes.wanted, *texture_rows);
+        if probes.vertices.as_ref().is_none_or(|b| b.capacity < count) {
+            let capacity = count.next_power_of_two();
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("marker_probe_vertices"),
+                size: (capacity * size_of::<ProbeVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            probes.vertices = Some(GrowingBuffer { buffer, capacity });
+        }
+        let vertex_buffer = &probes.vertices.as_ref().expect("made above").buffer;
+        self.queue
+            .write_buffer(vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("probe_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.probe_pipeline);
+            pass.set_bind_group(0, &target.depth_read_bind_group, &[]);
+            pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            pass.draw(0..count as u32, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: probes.readback.as_ref().expect("made with the texture"),
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        probes.in_flight = std::mem::take(&mut probes.wanted);
+        true
+    }
+
+    /// Puts the viewport's marker discs in its buffer, grown if needed.
+    fn upload_markers(&self, viewport: &mut Viewport) {
+        let markers = &viewport.markers;
+        if markers.is_empty() {
+            return;
+        }
+        if viewport
+            .marker_buffer
+            .as_ref()
+            .is_none_or(|b| b.capacity < markers.len())
+        {
+            let capacity = markers.len().next_power_of_two();
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("markers"),
+                size: (capacity * size_of::<MarkerDisc>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            viewport.marker_buffer = Some(GrowingBuffer { buffer, capacity });
+        }
+        if let Some(marker_buffer) = &viewport.marker_buffer {
+            self.queue
+                .write_buffer(&marker_buffer.buffer, 0, bytemuck::cast_slice(markers));
+        }
     }
 
     /// Writes each node's [`NodeUniforms`] in the order they're drawn,
@@ -1207,13 +1632,22 @@ impl PointRenderer {
                 | wgpu::TextureUsages::COPY_SRC,
         );
         let color = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        // TEXTURE_BINDING so the EDL pass can read it.
+        // TEXTURE_BINDING so the EDL pass, and the markers' probes, can read
+        // it.
         let depth = make_texture(
             "point_depth",
             DEPTH_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         )
         .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_read_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("depth_read_bind_group"),
+            layout: &self.depth_read_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&depth),
+            }],
+        });
         let edl_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("edl_bind_group"),
             layout: &self.edl_bind_group_layout,
@@ -1235,9 +1669,21 @@ impl PointRenderer {
             color,
             depth,
             edl_bind_group,
+            depth_read_bind_group,
             registered: false,
         }
     }
+}
+
+/// Tells one set of probes and drawn nodes from another, so the same
+/// question isn't asked of the GPU every frame of a still view.
+fn probes_signature(probes: &[DepthProbe], drawable: &[VoxelKey]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for probe in probes {
+        (probe.key, probe.pixel, probe.depth.to_bits()).hash(&mut hasher);
+    }
+    drawable.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// `result = destination × source`: the EDL pass outputs a shade factor that

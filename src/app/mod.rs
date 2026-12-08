@@ -22,6 +22,10 @@
 //! - [`panels`]: the settings panel's sections and the status bar.
 //! - [`user_config`]: the settings files applied, and the settings commands.
 //! - [`toasts`]: messages floating above the status bar.
+//! - [`survey`]: survey points over the cloud, read from CSV files: the
+//!   layers and the selected point; [`survey_import`], the dialog choosing
+//!   a file's columns; [`survey_overlay`], their markers over the 3D view;
+//!   and [`survey_panel`], the table of them along the foot of the window.
 
 mod camera_input;
 mod commands;
@@ -37,6 +41,10 @@ mod settings;
 mod settings_window;
 mod subcloud_mode;
 mod subcloud_tool;
+mod survey;
+mod survey_import;
+mod survey_overlay;
+mod survey_panel;
 mod thumbnails;
 mod toasts;
 mod tool_strip;
@@ -72,6 +80,8 @@ use session::Session;
 use settings::Settings;
 use subcloud_mode::{Reframe, SubcloudMode};
 use subcloud_tool::SubcloudTool;
+use survey::Survey;
+use survey_panel::survey_panel;
 use user_config::UserConfig;
 
 pub struct ViewerApp {
@@ -112,6 +122,8 @@ pub struct ViewerApp {
     /// The 3D view's size in physical pixels, as of the last frame with a
     /// cloud open.
     view_size_px: [u32; 2],
+    /// Survey points added from CSV files, kept when another cloud opens.
+    survey: Survey,
 }
 
 /// What the main area shows. Switched from the command palette, by drawing a
@@ -193,6 +205,7 @@ impl ViewerApp {
             sources: Vec::new(),
             settings_window_open: false,
             view_size_px: [1, 1],
+            survey: Survey::default(),
         };
         app.load_user_config(&cc.egui_ctx);
         if let Some(source) = initial_source.as_deref().and_then(open_ui::clean_source) {
@@ -301,7 +314,14 @@ impl ViewerApp {
             // Settings, which the settings window sets as defaults with no
             // cloud open.
             | Command::ToggleEdl
-            | Command::SetColorMode(_) => true,
+            | Command::SetColorMode(_)
+            // Survey points are kept in the file's coordinates, so can be
+            // added before a cloud is open.
+            | Command::AddPointsDialog
+            | Command::AddPointsFromPath
+            | Command::AddPoints(_) => true,
+            Command::TogglePointsPanel => !self.survey.layers.is_empty(),
+            Command::ZoomToPoint(at) => is_open && self.survey.point(*at).is_some(),
             Command::SaveImage => is_open && !self.export.is_busy(),
             // There's nothing to return to until a subcloud has been drawn.
             Command::SetMode(Mode::Subcloud) => is_open && self.subcloud.is_some(),
@@ -390,6 +410,17 @@ impl ViewerApp {
             Command::ShowCommands => self.palette.open(PaletteMode::Commands),
             Command::QuickOpen => self.palette.open(PaletteMode::Open),
             Command::Connector(command) => self.run_connector_command(command),
+            Command::AddPointsDialog => {
+                if let Some(path) = survey::pick_points_file() {
+                    self.run(ctx, Command::AddPoints(path));
+                }
+            }
+            Command::AddPointsFromPath => self.palette.ask(palette::ADD_POINTS_PROMPT),
+            Command::AddPoints(path) => self.add_points(&path),
+            Command::TogglePointsPanel => {
+                self.survey.panel_hidden = !self.survey.panel_hidden;
+            }
+            Command::ZoomToPoint(at) => self.zoom_to_point(at),
         }
         // The change shows next frame.
         ctx.request_repaint();
@@ -529,7 +560,8 @@ impl eframe::App for ViewerApp {
             .frame(self.theme.header_frame())
             .show_separator_line(false)
             .show(ui, |ui| {
-                open_ui::menu_bar(ui, &self.keymap, &mut self.pending)
+                let has_points = !self.survey.layers.is_empty();
+                open_ui::menu_bar(ui, &self.keymap, has_points, &mut self.pending)
             });
         egui::Panel::bottom("status_bar")
             .frame(self.theme.status_bar_frame())
@@ -566,6 +598,15 @@ impl eframe::App for ViewerApp {
         };
 
         let heights_action = self.settings_panel(ui);
+        // Under the 3D view only, between the side panels.
+        let is_open = matches!(self.state, LoadState::Open(_));
+        self.survey.panel_height = survey_panel(
+            ui,
+            &self.theme,
+            &mut self.survey,
+            is_open,
+            &mut self.pending,
+        );
 
         let export_view = self.export.job.as_ref().map(ExportJob::view);
         let image_aspect = (!self.settings.export.match_view).then(|| {
@@ -604,6 +645,7 @@ impl eframe::App for ViewerApp {
                             export_view: export_view.as_ref(),
                             image_aspect,
                             theme: &self.theme,
+                            survey: &mut self.survey,
                         };
                         match (self.mode, &mut self.subcloud) {
                             (Mode::Subcloud, Some(subcloud_mode)) => {
@@ -669,6 +711,7 @@ impl eframe::App for ViewerApp {
         }
 
         self.settings_window_ui(ui.ctx());
+        self.survey_import_ui(ui.ctx());
         self.palette_ui(ui.ctx());
         for command in mem::take(&mut self.pending) {
             self.run(ui.ctx(), command);
@@ -681,13 +724,16 @@ impl eframe::App for ViewerApp {
 
 impl ViewerApp {
     /// The messages, floating over the bottom-left of the main area just
-    /// above the status bar. Drawn last, so ones added this frame show.
+    /// above the status bar, or the survey points panel if it's showing.
+    /// Drawn last, so ones added this frame show.
     fn show_toasts(&mut self, ctx: &egui::Context) {
         let spacing = &self.theme.spacing;
         // In line with the status bar's text, and clear of the view's edge.
         let left = spacing.panel_gap / 2.0 + spacing.panel_padding;
-        let bottom =
-            self.theme.status_bar_height() + spacing.panel_gap / 2.0 + spacing.panel_padding;
+        let bottom = self.theme.status_bar_height()
+            + self.survey.panel_height
+            + spacing.panel_gap / 2.0
+            + spacing.panel_padding;
         self.user_config
             .messages
             .show(ctx, &self.theme, left, bottom);

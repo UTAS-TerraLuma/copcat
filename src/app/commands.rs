@@ -18,6 +18,7 @@ use crate::subcloud::ShapeKind;
 use super::Mode;
 use super::connectors::NewSource;
 use super::settings::ColorMode;
+use super::survey::PointRef;
 
 /// Something the user asked for.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +74,18 @@ pub(crate) enum Command {
     SetTheme(&'static str),
     /// Browse, add or remove data sources (connectors).
     Connector(ConnectorCommand),
+    /// Choose a CSV file of survey points to add over the cloud.
+    AddPointsDialog,
+    /// Type or paste the path of a CSV file of survey points, in the
+    /// command palette.
+    AddPointsFromPath,
+    /// Read the CSV file at this path and ask which columns hold what, to
+    /// add its points as a layer.
+    AddPoints(String),
+    /// Show or hide the survey points panel.
+    TogglePointsPanel,
+    /// Look closely at a survey point in Explore mode, and select it.
+    ZoomToPoint(PointRef),
 }
 
 /// What to do with data sources (see `super::connectors`).
@@ -152,8 +165,9 @@ const fn info(
 
 impl Command {
     /// Every command that needs no argument: what a settings file's
-    /// keybindings can name. Leaves out [`Command::OpenSource`], which needs
-    /// a source.
+    /// keybindings can name. Leaves out [`Command::OpenSource`] and
+    /// [`Command::AddPoints`], which need a path, and
+    /// [`Command::ZoomToPoint`], which needs a point.
     pub(crate) fn all() -> Vec<Self> {
         let mut commands = vec![
             Self::OpenFileDialog,
@@ -190,6 +204,11 @@ impl Command {
             ]
             .map(Self::Connector),
         );
+        commands.extend([
+            Self::AddPointsDialog,
+            Self::AddPointsFromPath,
+            Self::TogglePointsPanel,
+        ]);
         commands
     }
 
@@ -203,6 +222,9 @@ impl Command {
             Self::OpenFileDialog,
             Self::OpenUrlDialog,
             Self::BrowseSources,
+            Self::AddPointsDialog,
+            Self::AddPointsFromPath,
+            Self::TogglePointsPanel,
             Self::SetProjection(Projection::Perspective),
             Self::SetProjection(Projection::Orthographic),
             Self::ToggleProjection,
@@ -346,6 +368,15 @@ impl Command {
                 ConnectorCommand::Save(_) => info("sources.save", "Save data source", None),
                 ConnectorCommand::Delete(_) => info("sources.delete", "Delete data source", None),
             },
+            Self::AddPointsDialog => info("points.add", "Add survey points…", None),
+            Self::AddPointsFromPath => {
+                info("points.add_path", "Add survey points from path…", None)
+            }
+            Self::AddPoints(_) => info("points.add_file", "Add survey points from a file", None),
+            Self::TogglePointsPanel => {
+                info("view.toggle_points", "Toggle survey points panel", None)
+            }
+            Self::ZoomToPoint(_) => info("points.zoom_to", "Zoom to survey point", None),
         }
     }
 }
@@ -450,6 +481,8 @@ mod tests {
             ]
             .map(Command::Connector),
         );
+        commands.push(Command::AddPoints("rover.csv".to_owned()));
+        commands.push(Command::ZoomToPoint(PointRef { layer: 0, index: 0 }));
         commands
     }
 

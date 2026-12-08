@@ -139,6 +139,36 @@ To render the view you're looking at, click **Copy as command** in the viewer an
 paste the command it copies. Run `copcat render --help` for the camera and style
 options.
 
+## Survey points
+
+Known points, such as GNSS rover shots or ground control, can be drawn over the cloud
+to see how they sit against it. **File > Add survey points…** chooses a CSV file
+(**Add survey points from path…** in the command palette takes a typed path). The file
+needs a header row; commas, tabs or semicolons all work, and fields can be quoted.
+
+A dialog then asks which columns are the easting (X), northing (Y), height (Z) and,
+optionally, the point's ID, guessed from the header: `easting`, `northing` and
+`ellipsoid_height` say, preferring an elevation or ellipsoid height to a pole or
+antenna height. The points must be in the cloud's coordinate system. Rows whose X, Y
+or Z isn't a number are left out, and counted.
+
+Each file becomes a layer, listed in the **Survey points** panel under the 3D view
+(**View > Toggle survey points panel** hides it). There you set the markers' colour
+and size, show each point's ID beside it, and show or hide points one by one or all
+at once. Click a row to select its point; **Zoom to** (or a double-click) looks closely
+at it in Explore mode. In the 3D view, hover over a marker to see its ID and
+coordinates, and click it to select it in the table.
+
+Markers are drawn in both Explore and Subcloud mode (only those inside the
+subcloud). With **Draw on top** (the default) a layer's markers are drawn over the
+cloud, never hidden behind it. Turn it off and the cloud hides the markers it's in
+front of, so a point under a tree or a roof disappears while one on open ground stays
+in sight; a hidden marker shows no label or hover card and can't be clicked, though
+the selected point's ring always shows. A marker may sit up to 0.75 m into the
+cloud before it's hidden, as a rover point sits inside the band of ground points
+around it. They're drawn at the file's heights, so they don't follow the cloud when
+it's drawn at height above ground. Saved images and `copcat render` leave them out.
+
 ## Settings
 
 **File > Settings…** (or **Settings…** in the command palette) opens the Settings
@@ -228,6 +258,9 @@ the subcloud tools and the views from each side). The commands are:
 | `palette.open` | Quick open… | Ctrl+O |
 | `file.open` | Open file… | |
 | `file.open_url` | Open URL… | |
+| `points.add` | Add survey points… (choose a CSV file) | |
+| `points.add_path` | Add survey points from path… (type it in the palette) | |
+| `view.toggle_points` | Toggle survey points panel | |
 | `sources.list` | Browse STAC sources… | |
 | `mode.explore`, `mode.subcloud` | Explore or Subcloud mode | |
 | `subcloud.tool_line`, `subcloud.tool_circle`, `subcloud.tool_square` | Draw a line, circle or square subcloud | |

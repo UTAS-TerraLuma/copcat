@@ -126,6 +126,13 @@ pub(crate) const OPEN_URL_PROMPT: ArgPrompt = ArgPrompt {
     finish: |text| clean_source(text).map(Command::OpenSource),
 };
 
+/// Asks for a CSV file's path, for [`Command::AddPointsFromPath`].
+pub(crate) const ADD_POINTS_PROMPT: ArgPrompt = ArgPrompt {
+    title: "Add survey points",
+    hint: "CSV file path",
+    finish: |text| clean_source(text).map(Command::AddPoints),
+};
+
 type ProviderFactory = dyn Fn() -> Box<dyn Provider> + Send + Sync;
 
 /// Makes the provider for a sub-list, when its item is chosen.
@@ -180,10 +187,12 @@ impl PaletteItem {
     }
 
     /// `command`, titled and enabled as it is now, with its shortcut. Open
-    /// URL asks for its URL in the palette.
+    /// URL asks for its URL in the palette, and Add survey points from path
+    /// for its path.
     pub(crate) fn command(command: Command, env: &Env<'_>) -> Self {
         let action = match command {
             Command::OpenUrlDialog => ItemAction::Prompt(OPEN_URL_PROMPT),
+            Command::AddPointsFromPath => ItemAction::Prompt(ADD_POINTS_PROMPT),
             _ => ItemAction::Run(command.clone()),
         };
         Self {

@@ -16,6 +16,8 @@ use super::commands::Command;
 use super::session::{Session, Views};
 use super::settings::{DiagnosticsSettings, MapStyleSettings, PointSizeMode, ViewSettings};
 use super::subcloud_tool::SubcloudTool;
+use super::survey::Survey;
+use super::survey_overlay;
 use super::tool_strip::tool_strip;
 
 /// Gap between the 3D view's edges and the gizmo, in logical pixels.
@@ -44,6 +46,9 @@ pub(crate) struct Scene<'a> {
     /// view's own. The view frames it.
     pub(crate) image_aspect: Option<f32>,
     pub(crate) theme: &'a Theme,
+    /// The survey points drawn over the view, whose selection a click
+    /// changes.
+    pub(crate) survey: &'a mut Survey,
 }
 
 /// Point style from the settings. Sizes are set in logical pixels, so
@@ -122,13 +127,15 @@ impl Scene<'_> {
         )
     }
 
-    /// Draws the selected nodes (and debug bounds) into the main viewport.
+    /// Draws the selected nodes (and debug bounds, and survey points the
+    /// cloud may hide) into the main viewport.
     pub(crate) fn render_main(
         &mut self,
         area: &ViewArea,
         camera: &OrbitCamera,
         clip: Option<Footprint>,
     ) -> egui::TextureId {
+        survey_overlay::prepare(self, area, camera, clip.as_ref());
         let lines = if self.diagnostics.show_bounds {
             self.session
                 .bounds_lines(self.renderer, self.diagnostics.show_loaded_bounds)
@@ -160,6 +167,8 @@ pub(crate) struct ViewArea {
     pub(crate) image_slot: egui::layers::ShapeIdx,
     /// Above the image and below the gizmo: the Save image frame.
     pub(crate) frame_slot: egui::layers::ShapeIdx,
+    /// Above the frame and below the gizmo: the survey points' markers.
+    pub(crate) overlay_slot: egui::layers::ShapeIdx,
 }
 
 impl ViewArea {
@@ -178,6 +187,7 @@ impl ViewArea {
             pixels_per_point,
             image_slot: ui.painter().add(egui::Shape::Noop),
             frame_slot: ui.painter().add(egui::Shape::Noop),
+            overlay_slot: ui.painter().add(egui::Shape::Noop),
         }
     }
 
@@ -225,8 +235,8 @@ impl ViewArea {
     }
 }
 
-/// Explore mode: the whole cloud in one 3D view, with the subcloud tools
-/// floating over it. With a tool picked, dragging draws a subcloud instead
+/// Explore mode: the whole cloud in one 3D view, with the survey points and
+/// the subcloud tools floating over it. With a tool picked, dragging draws a subcloud instead
 /// of orbiting; returns it once the drag ends. The tools' buttons push
 /// their commands to `commands`.
 pub(crate) fn explore_view(
@@ -259,6 +269,7 @@ pub(crate) fn explore_view(
     scene.session.update(scene.renderer, views, &lod);
     let texture_id = scene.render_main(&area, camera, None);
     area.paint(ui, texture_id, scene.image_aspect, scene.theme);
+    survey_overlay::show(ui, &area, camera, scene, None, !drawing);
     tool.paint(ui, &area, camera, scene.theme);
     tool_strip(ui, scene.theme, area.rect, tool.picked(), commands);
     drawn

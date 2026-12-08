@@ -17,6 +17,18 @@ it, so there are no licensing or privacy concerns.
 The integration tests (`tests/common/mod.rs`, `expected`) assert these
 numbers, and `tests/golden/*.png` are renders of this exact file.
 
+`survey_points.csv` is a hand-written CSV of survey points over the fixture, laid out
+like a GNSS rover file (`point_code,Pole height,easting,northing,ellipsoid_height`),
+for `tests/ui_survey_points.rs`. Heights are from `ground_z` in `generate_fixture.py`:
+
+- `gcp_sw`, `gcp_se`, `gcp_ne`: on the ground at (10, 10), (95, 5) and (90, 50) m
+  from the south-west corner
+- `roof`: on the building's roof, at its centre (21, 44)
+- `tree_tip`: the tallest tree's tip, (80, 15) at Z 125
+- `above_ground`: 2 m above the ground at (50, 30)
+- `under_roof`: on the ground under the building's roof, at (26, 40)
+- `no_fix`: no height, so it's skipped
+
 `stac/` holds hand-written STAC catalogs pointing at the fixture, served by
 the test server (`tests/common/server.rs`) for `tests/stac_client.rs` and
 `tests/ui_connectors.rs`:

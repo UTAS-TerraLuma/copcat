@@ -10,6 +10,8 @@ default-run = "copcat-viewer"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.7", features = ["derive"] }
 copc-streaming = "0.2.0"
+# Reads survey points from CSV files (src/survey_points.rs).
+csv = "1.4.0"
 eframe = "0.36.2"
 glam = { version = "0.34.1", features = ["bytemuck"] }
 # Already in the tree through eframe; decodes STAC thumbnails (src/app/thumbnails.rs).

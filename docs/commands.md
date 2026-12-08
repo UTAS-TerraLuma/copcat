@@ -1,6 +1,6 @@
 # Commands
 
-Every command in copcat, as of 2026-11-27. The source of truth is
+Every command in copcat, as of 2026-12-08. The source of truth is
 `src/app/commands.rs`; if this list and the code disagree, the code is right.
 
 Shortcuts are the defaults. Ctrl is Cmd on a Mac. Any command, listed in the
@@ -22,7 +22,7 @@ They're separate lists: each shortcut opens its own, in place of the other if
 that's showing. Up and Down move through the list, Page Up and Page Down move
 by a page, Enter chooses, and Esc goes back a level or closes. Backspace in an
 empty field also goes back a level. Some items open a sub-list or ask for text
-(Select theme…, Add STAC source…, From URL…) above the list they're in; Esc
+(Select theme…, Add STAC source…, From URL…, Add survey points from path…) above the list they're in; Esc
 goes back to it.
 
 ## Quick open (Ctrl+O)
@@ -56,6 +56,14 @@ bound in `keybindings`.
 | Open file… | | `file.open` | yes |
 | Open URL… | | `file.open_url` | yes |
 | Browse STAC sources… | | `sources.list` | yes |
+
+### Survey points
+
+| Command | Shortcut | Id | In the palette |
+|---|---|---|---|
+| Add survey points… (choose a CSV file; also **File > Add survey points…**) | | `points.add` | yes |
+| Add survey points from path… (type the path in the palette) | | `points.add_path` | yes |
+| Toggle survey points panel (also **View**) | | `view.toggle_points` | yes |
 
 ### View
 

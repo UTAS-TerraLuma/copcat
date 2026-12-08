@@ -13,6 +13,7 @@ use super::camera_input::camera_controls;
 use super::commands::Command;
 use super::scene::{Scene, ViewArea, show_gizmo};
 use super::session::Views;
+use super::survey_overlay;
 use super::tool_strip::{Icon, icon_button};
 
 /// Subcloud mode's state, which lasts while the cloud is open.
@@ -223,8 +224,8 @@ impl SubcloudMode {
             .on_hover_text("Where the middle of the shape is, in the file's coordinates");
     }
 
-    /// The 3D view of just the subcloud, then the map, which needs this
-    /// frame's node selection.
+    /// The 3D view of just the subcloud, with the survey points inside it,
+    /// then the map, which needs this frame's node selection.
     pub(crate) fn view(
         &mut self,
         ui: &mut egui::Ui,
@@ -278,6 +279,7 @@ impl SubcloudMode {
         scene.session.update(scene.renderer, views, &lod);
         let texture_id = scene.render_main(&area, &self.camera, Some(footprint));
         area.paint(ui, texture_id, scene.image_aspect, scene.theme);
+        survey_overlay::show(ui, &area, &self.camera, scene, Some(footprint), true);
 
         if let Some(frame) = map_frame {
             let style = scene.map_style(area.pixels_per_point);

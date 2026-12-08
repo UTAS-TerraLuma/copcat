@@ -11,9 +11,15 @@ use super::commands::{Command, Keymap, SettingsCommand};
 const FILE_FILTER: (&str, &[&str]) = ("COPC point cloud (*.copc.laz)", &["laz"]);
 
 /// The menu bar along the top of the window: File, for `.copcat` files
-/// still to come and the settings; Open, which opens a file or URL or
-/// browses the data sources; and View, which shows the command palette.
-pub(crate) fn menu_bar(ui: &mut egui::Ui, keymap: &Keymap, commands: &mut Vec<Command>) {
+/// still to come, adding survey points and the settings; Open, which opens
+/// a file or URL or browses the data sources; and View, which shows the
+/// command palette, and the survey points panel if `has_points`.
+pub(crate) fn menu_bar(
+    ui: &mut egui::Ui,
+    keymap: &Keymap,
+    has_points: bool,
+    commands: &mut Vec<Command>,
+) {
     egui::MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
             let later = "Coming later: a .copcat file will keep a view, the cloud and its \
@@ -21,6 +27,18 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, keymap: &Keymap, commands: &mut Vec<Co
             for title in ["Open .copcat file…", "Save .copcat file…"] {
                 ui.add_enabled(false, egui::Button::new(title))
                     .on_disabled_hover_text(later);
+            }
+            ui.separator();
+            let command = Command::AddPointsDialog;
+            if titled_button(ui, keymap, command.title(), &command)
+                .on_hover_text(
+                    "Draw known points from a CSV file (easting, northing, height) over the \
+                     cloud",
+                )
+                .clicked()
+            {
+                commands.push(command);
+                ui.close();
             }
             ui.separator();
             let settings = [
@@ -77,13 +95,31 @@ pub(crate) fn menu_bar(ui: &mut egui::Ui, keymap: &Keymap, commands: &mut Vec<Co
             }
         });
         ui.menu_button("View", |ui| {
-            let command = Command::ShowCommands;
-            if titled_button(ui, keymap, command.title(), &command)
-                .on_hover_text("Search the commands, and run one")
-                .clicked()
-            {
-                commands.push(command);
-                ui.close();
+            let items = [
+                (
+                    Command::ShowCommands,
+                    "Search the commands, and run one",
+                    true,
+                ),
+                (
+                    Command::TogglePointsPanel,
+                    "Show or hide the table of survey points along the foot of the window",
+                    has_points,
+                ),
+            ];
+            for (command, hover, enabled) in items {
+                let response = ui.add_enabled_ui(enabled, |ui| {
+                    titled_button(ui, keymap, command.title(), &command)
+                });
+                if response
+                    .inner
+                    .on_hover_text(hover)
+                    .on_disabled_hover_text("Add survey points first, from the File menu")
+                    .clicked()
+                {
+                    commands.push(command);
+                    ui.close();
+                }
             }
         });
     });

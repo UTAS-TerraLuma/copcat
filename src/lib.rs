@@ -22,6 +22,7 @@ pub mod stac;
 mod subcloud;
 mod subcloud_map;
 mod summary;
+mod survey_points;
 mod theme;
 #[cfg(windows)]
 mod windows_dpi;
