@@ -6,8 +6,9 @@ use std::f32::consts::TAU;
 
 use eframe::egui;
 
-use crate::app::LoadState;
+use crate::app::clouds::Clouds;
 use crate::app::commands::Command;
+use crate::app::{CompareState, LoadState};
 use crate::format::format_count;
 use crate::renderer::PointRenderer;
 use crate::theme::Theme;
@@ -26,26 +27,35 @@ struct Status {
 }
 
 impl Status {
-    fn of(state: &LoadState, renderer: &PointRenderer) -> Self {
-        match state {
-            LoadState::Idle => Self::default(),
-            LoadState::Opening { .. } => Self {
+    /// The status of the primary cloud's `state`, adding in the comparison
+    /// cloud's (`compare`) once the primary is open (`clouds`).
+    fn of(
+        state: &LoadState,
+        compare: &CompareState,
+        clouds: Option<Clouds<'_>>,
+        renderer: &PointRenderer,
+    ) -> Self {
+        match (state, clouds) {
+            (LoadState::Opening { .. }, _) => Self {
                 opening: true,
                 ..Self::default()
             },
-            LoadState::Open(session) => Self {
-                drawn: Some(session.drawn_points(renderer)),
-                waiting: session.requested.len(),
-                failed: session
-                    .last_error
-                    .as_ref()
-                    .map(|error| (session.failed.len(), error.clone())),
-                ..Self::default()
-            },
-            LoadState::Failed { .. } => Self {
+            (LoadState::Open(_), Some(clouds)) => {
+                let last_error = clouds.all().find_map(|session| session.last_error.as_ref());
+                let failed = clouds.all().map(|session| session.failed.len()).sum();
+                Self {
+                    opening: matches!(compare, CompareState::Opening { .. }),
+                    drawn: Some(clouds.drawn_points(renderer)),
+                    waiting: clouds.all().map(|session| session.requested.len()).sum(),
+                    failed: last_error.map(|error| (failed, error.clone())),
+                    ..Self::default()
+                }
+            }
+            (LoadState::Failed { .. }, _) => Self {
                 open_failed: true,
                 ..Self::default()
             },
+            (LoadState::Idle | LoadState::Open(_), _) => Self::default(),
         }
     }
 }
@@ -56,11 +66,14 @@ impl Status {
 pub(crate) fn status_bar(
     ui: &mut egui::Ui,
     state: &LoadState,
+    compare: &CompareState,
+    clouds: Option<Clouds<'_>>,
     renderer: &PointRenderer,
     theme: &Theme,
     commands: &mut Vec<Command>,
 ) {
-    status_line(ui, &Status::of(state, renderer), theme, commands);
+    let status = Status::of(state, compare, clouds, renderer);
+    status_line(ui, &status, theme, commands);
 }
 
 fn status_line(ui: &mut egui::Ui, status: &Status, theme: &Theme, commands: &mut Vec<Command>) {

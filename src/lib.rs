@@ -8,6 +8,7 @@ mod classification;
 mod cloud;
 mod config;
 mod crs;
+mod difference;
 mod export;
 mod format;
 mod gizmo;
@@ -34,15 +35,20 @@ use eframe::{egui, egui_wgpu};
 pub use config::Locations as ConfigLocations;
 pub use export::{RenderArgs, render};
 pub use heights::HeightSettings;
-pub use summary::{CloudSummary, SummaryPoint, read_cloud};
+pub use summary::{CloudSummary, SummaryPoint, read_cloud, read_cloud_in_frame};
 
 /// Opens the viewer window and blocks until it's closed. `initial_source` is a
 /// COPC URL or file path to load on startup, reading its heights from where
-/// `heights` says.
+/// `heights` says, and `compare_source` one to compare with it, in its
+/// coordinates, once it's open.
 ///
 /// Settings come from the user's and the workspace's settings files (see
 /// [`ConfigLocations::from_env`]).
-pub fn run_viewer(initial_source: Option<String>, heights: HeightSettings) -> eframe::Result {
+pub fn run_viewer(
+    initial_source: Option<String>,
+    compare_source: Option<String>,
+    heights: HeightSettings,
+) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Copcat")
         .with_inner_size([1280.0, 800.0]);
@@ -76,6 +82,7 @@ pub fn run_viewer(initial_source: Option<String>, heights: HeightSettings) -> ef
             let app = app::ViewerApp::new(
                 cc,
                 initial_source,
+                compare_source,
                 heights,
                 Some(ConfigLocations::from_env()),
             )?;
@@ -107,7 +114,25 @@ pub fn viewer_app(
     initial_source: Option<String>,
     heights: HeightSettings,
 ) -> Result<impl eframe::App + use<>, &'static str> {
-    app::ViewerApp::new(cc, initial_source, heights, None)
+    app::ViewerApp::new(cc, initial_source, None, heights, None)
+}
+
+/// [`viewer_app`], comparing `compare_source` with `initial_source` once
+/// it's open. Not a stable API.
+#[doc(hidden)]
+pub fn viewer_app_comparing(
+    cc: &eframe::CreationContext<'_>,
+    initial_source: String,
+    compare_source: String,
+    heights: HeightSettings,
+) -> Result<impl eframe::App + use<>, &'static str> {
+    app::ViewerApp::new(
+        cc,
+        Some(initial_source),
+        Some(compare_source),
+        heights,
+        None,
+    )
 }
 
 /// [`viewer_app`], reading settings files from `locations`. Not a stable
@@ -119,5 +144,5 @@ pub fn viewer_app_with_settings(
     heights: HeightSettings,
     locations: ConfigLocations,
 ) -> Result<impl eframe::App + use<>, &'static str> {
-    app::ViewerApp::new(cc, initial_source, heights, Some(locations))
+    app::ViewerApp::new(cc, initial_source, None, heights, Some(locations))
 }

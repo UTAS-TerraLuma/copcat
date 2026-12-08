@@ -6,7 +6,7 @@ use std::sync::mpsc::TryRecvError;
 
 use copc_streaming::VoxelKey;
 
-use crate::cloud::CloudInfo;
+use crate::cloud::{CloudInfo, CloudSlot, NodeId};
 use crate::heights::{HeightKind, HeightSource};
 use crate::loader::{Event, Loader, OpenedCloud};
 use crate::lod::{self, LodSettings, Octree, Selection};
@@ -14,10 +14,6 @@ use crate::renderer::{self, LineVertex, PointColor, PointRenderer, uses_16_bit_c
 use crate::subcloud_map;
 
 use super::settings::ColorMode;
-
-/// The GPU cache may hold this many times the point budget. The headroom keeps
-/// recently seen nodes around, so looking back at them doesn't refetch.
-const GPU_CACHE_FACTOR: u64 = 3;
 
 // Debug bounds colours, as straight RGBA.
 pub(crate) const FETCHING_COLOR: [f32; 4] = [1.0, 0.55, 0.1, 1.0];
@@ -27,6 +23,9 @@ pub(crate) const FAILED_COLOR: [f32; 4] = [1.0, 0.2, 0.2, 1.0];
 
 /// An open cloud: the loader thread plus what the UI knows about each node.
 pub(crate) struct Session {
+    /// Which of the open clouds this is: its nodes on the GPU are kept
+    /// under this.
+    pub(crate) slot: CloudSlot,
     pub(crate) loader: Loader,
     pub(crate) info: CloudInfo,
     pub(crate) octree: Octree,
@@ -60,9 +59,10 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(loader: Loader, opened: OpenedCloud) -> Self {
+    pub(crate) fn new(loader: Loader, opened: OpenedCloud, slot: CloudSlot) -> Self {
         let shown = opened.info.default_height();
         let mut session = Self {
+            slot,
             loader,
             info: opened.info,
             octree: opened.octree,
@@ -95,6 +95,32 @@ impl Session {
         self.info.heights[self.shown] == Some(HeightSource::Z)
     }
 
+    /// `kind` if the file has it, else the height it shows first: what to
+    /// draw this cloud at while another is drawn at `kind`.
+    pub(crate) fn height_like(&self, kind: HeightKind) -> HeightKind {
+        if self.info.heights[kind].is_some() {
+            kind
+        } else {
+            self.info.default_height()
+        }
+    }
+
+    /// The renderer's name for this cloud's node `key`.
+    pub(crate) fn id(&self, key: VoxelKey) -> NodeId {
+        NodeId::new(self.slot, key)
+    }
+
+    /// Whether node `key` is on the GPU.
+    pub(crate) fn is_loaded(&self, renderer: &PointRenderer, key: &VoxelKey) -> bool {
+        renderer.has_node(&self.id(*key))
+    }
+
+    /// The renderer's names for `keys`, nodes of this cloud.
+    pub(crate) fn ids<'s>(&self, keys: &'s [VoxelKey]) -> impl Iterator<Item = NodeId> + 's {
+        let slot = self.slot;
+        keys.iter().map(move |key| NodeId::new(slot, *key))
+    }
+
     /// Uploads newly loaded nodes. Errors if the loader can't continue.
     pub(crate) fn receive(&mut self, renderer: &mut PointRenderer) -> Result<(), String> {
         loop {
@@ -106,7 +132,8 @@ impl Session {
                         Ok(node) => {
                             let colors = node.colors.as_deref();
                             self.rgb_is_16_bit |= colors.is_some_and(uses_16_bit_color);
-                            renderer.insert_node(key, &node.points, colors, &node.classes);
+                            let id = self.id(key);
+                            renderer.insert_node(id, &node.points, colors, &node.classes);
                             for &class in &node.classes {
                                 self.classes_seen[class as usize] = true;
                             }
@@ -139,11 +166,11 @@ impl Session {
     }
 
     /// Picks the nodes for this view (and the map's and image being saved,
-    /// if given), asks the loader for missing ones and
-    /// frees GPU memory if the cache is over budget.
-    pub(crate) fn update(
+    /// if given) and asks the loader for missing ones. Freeing GPU memory is
+    /// up to the caller, once every cloud has chosen (see [`Session::kept`]).
+    pub(crate) fn select(
         &mut self,
-        renderer: &mut PointRenderer,
+        renderer: &PointRenderer,
         views: Views<'_>,
         settings: &LodSettings,
     ) {
@@ -160,7 +187,7 @@ impl Session {
         // The 3D view's nodes go first, so the map never delays
         // them, except for an image being saved, which the user is waiting for.
         let not_loaded =
-            |key: &&VoxelKey| !renderer.has_node(key) && !self.failed.contains_key(key);
+            |key: &&VoxelKey| !self.is_loaded(renderer, key) && !self.failed.contains_key(key);
         // `insert` returns false for a key already seen, which drops duplicates.
         let mut seen = HashSet::new();
         let wanted: Vec<VoxelKey> = export_keys
@@ -171,27 +198,40 @@ impl Session {
             .filter(|key| seen.insert(**key))
             .copied()
             .collect();
-        // Only message the loader when something changed, not every frame.
+        self.request(wanted);
+    }
+
+    /// Chooses nothing and stops asking for nodes, for a cloud that's
+    /// hidden. Its loaded nodes stay on the GPU until evicted.
+    pub(crate) fn hide(&mut self) {
+        self.selection = Selection::default();
+        self.map_selection = Selection::default();
+        self.export_selection = None;
+        self.request(Vec::new());
+    }
+
+    /// Replaces the loader's queue with `wanted`. Only messages the loader
+    /// when something changed, not every frame.
+    fn request(&mut self, wanted: Vec<VoxelKey>) {
         if wanted != self.requested {
             self.loader.want(wanted.clone());
             self.requested = wanted;
         }
+    }
 
-        let keep: HashSet<VoxelKey> = self
-            .selection
+    /// The nodes the views chose, which mustn't be evicted.
+    pub(crate) fn kept(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let export_keys = self.export_selection.iter().flat_map(|s| &s.keys);
+        self.selection
             .keys
             .iter()
             .chain(&self.map_selection.keys)
             .chain(export_keys)
-            .copied()
-            .collect();
-        let cache_budget = settings.point_budget * GPU_CACHE_FACTOR;
-        for key in renderer.evict_to_budget(cache_budget, &keep) {
-            self.loader.evicted(key);
-        }
+            .map(|key| self.id(*key))
     }
 
-    /// The colouring to draw with: RGB only if the file has it.
+    /// The colouring to draw with: RGB only if the file has it, and height
+    /// for Difference, which colours both clouds together instead.
     pub(crate) fn point_color(&self, mode: ColorMode) -> PointColor {
         match mode {
             ColorMode::Rgb if self.info.has_rgb => PointColor::rgb(self.rgb_is_16_bit),
@@ -206,7 +246,7 @@ impl Session {
         let keys = &self.export_selection.as_ref()?.keys;
         let done = keys
             .iter()
-            .filter(|key| renderer.has_node(key) || self.failed.contains_key(key))
+            .filter(|key| self.is_loaded(renderer, key) || self.failed.contains_key(key))
             .count();
         Some((done, keys.len()))
     }
@@ -216,7 +256,7 @@ impl Session {
         self.selection
             .keys
             .iter()
-            .filter(|key| renderer.has_node(key))
+            .filter(|key| self.is_loaded(renderer, key))
             .filter_map(|key| self.octree.point_count(key))
             .map(u64::from)
             .sum()
@@ -234,7 +274,7 @@ impl Session {
                 Some(FETCHING_COLOR)
             } else if self.failed.contains_key(key) {
                 Some(FAILED_COLOR)
-            } else if renderer.has_node(key) {
+            } else if self.is_loaded(renderer, key) {
                 include_loaded.then_some(LOADED_COLOR)
             } else {
                 Some(QUEUED_COLOR)
@@ -259,7 +299,8 @@ impl Session {
     }
 }
 
-/// The views `Session::update` chooses nodes for.
+/// The views `Session::select` chooses nodes for.
+#[derive(Clone, Copy)]
 pub(crate) struct Views<'a> {
     pub(crate) main: &'a lod::View,
     pub(crate) map: Option<&'a lod::View>,

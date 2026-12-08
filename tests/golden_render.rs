@@ -45,13 +45,25 @@ struct Cli {
 /// Renders the fixture with `copcat render`'s `flags`, or `None` (after
 /// printing SKIPPED) when there's no GPU and none is required.
 fn render(name: &str, flags: &[&str]) -> Option<Rgb> {
+    render_source(name, &common::fixture(), flags)
+}
+
+/// Renders the fixture with fixture B (`compare`) drawn with it, as
+/// `--compare` does.
+fn render_compared(name: &str, compare: &Path, flags: &[&str]) -> Option<Rgb> {
+    let mut argv = vec!["--compare", compare.to_str().unwrap()];
+    argv.extend_from_slice(flags);
+    render(name, &argv)
+}
+
+/// Renders `source` with `copcat render`'s `flags`, like [`render`].
+fn render_source(name: &str, source: &Path, flags: &[&str]) -> Option<Rgb> {
     let dir = common::scratch_dir(&format!("golden_render-{name}"));
     let output = dir.join(format!("{name}.png"));
     let size = [WIDTH.to_string(), HEIGHT.to_string()];
-    let fixture = common::fixture();
     let mut argv = vec![
         "render",
-        fixture.to_str().unwrap(),
+        source.to_str().unwrap(),
         "-o",
         output.to_str().unwrap(),
         "--width",
@@ -304,6 +316,254 @@ fn east_view_should_match_golden() {
     assert!((2_000..40_000).contains(&count), "{count} pixels drawn");
     assert!(x0 > 5 && x1 < WIDTH - 5);
     assert_matches_golden("east_height", &image);
+}
+
+/// What a pixel of a difference render shows, by its hue: the theme's grey,
+/// vermilion and sky blue keep their hue when eye-dome lighting darkens
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Both,
+    OnlyA,
+    OnlyB,
+}
+
+fn kind(pixel: [u8; 3], background: [u8; 3]) -> Option<Kind> {
+    if !is_drawn(pixel, background) {
+        return None;
+    }
+    let [r, g, b] = pixel.map(i32::from);
+    if r > g + 30 && r > b + 50 {
+        Some(Kind::OnlyA)
+    } else if b > r + 50 {
+        Some(Kind::OnlyB)
+    } else if (r - g).abs() <= 12 && (g - b).abs() <= 12 && r > 24 {
+        Some(Kind::Both)
+    } else {
+        None
+    }
+}
+
+/// Every pixel of `kind`, as (x, y).
+fn pixels_of(image: &Rgb, wanted: Kind) -> Vec<(u32, u32)> {
+    let background = background(image);
+    (0..image.height)
+        .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| kind(image.at(x, y), background) == Some(wanted))
+        .collect()
+}
+
+/// Where a top view of the fixture's site draws the point `east`, `north`
+/// metres from its south-west corner, given the box it draws the site in.
+fn site_pixel([x0, y0, x1, y1]: [u32; 4], east: f64, north: f64) -> (f64, f64) {
+    let (w, h) = (f64::from(x1 - x0), f64::from(y1 - y0));
+    (
+        f64::from(x0) + east / 100.0 * w,
+        f64::from(y0) + (1.0 - north / 60.0) * h,
+    )
+}
+
+/// The flags of the difference renders: by depth too, else the removed tree
+/// and the new shed would match the ground behind them.
+///
+/// PDAL lays out the two files' octrees differently, so the same points
+/// fall in different nodes. The renders load every node and draw points at
+/// a fixed size, so both clouds draw each point they share the same; with
+/// less detail loaded, or adaptive sizes (which come from each node's
+/// spacing), unchanged trees show specks only in one.
+const DIFFERENCE: [&str; 8] = [
+    "--color",
+    "difference",
+    "--difference-depth",
+    "0.5",
+    "--point-size",
+    "2",
+    "--target-spacing",
+    "0.5",
+];
+
+/// Fixture B against the fixture from above: the removed tree is only in A,
+/// the new shed only in B, and everything else, such as the open ground and
+/// the other trees, in both.
+#[test]
+fn difference_from_above_should_show_the_removed_tree_and_the_new_shed() {
+    let mut flags = DIFFERENCE.to_vec();
+    flags.extend(["--view", "top"]);
+    let Some(image) = render_compared("difference_top", &common::fixture_b(), &flags) else {
+        return;
+    };
+    let (_, bbox) = drawn(&image);
+    let (only_a, only_b) = (
+        pixels_of(&image, Kind::OnlyA),
+        pixels_of(&image, Kind::OnlyB),
+    );
+    let both = pixels_of(&image, Kind::Both);
+    eprintln!(
+        "pixels: {} both, {} only in A, {} only in B",
+        both.len(),
+        only_a.len(),
+        only_b.len()
+    );
+    let metres_per_pixel = 100.0 / f64::from(bbox[2] - bbox[0]);
+    // The tree is 481 points, where its crown is over the ground; the shed
+    // is 6 x 5 m of roof.
+    assert!(only_a.len() > 15, "{} pixels only in A", only_a.len());
+    assert!(only_b.len() > 60, "{} pixels only in B", only_b.len());
+    let [tree_x, tree_y] = common::expected_b::REMOVED_TREE;
+    let (tree_px, tree_py) = site_pixel(bbox, tree_x, tree_y);
+    let reach = (common::expected_b::REMOVED_TREE_RADIUS + 1.0) / metres_per_pixel;
+    for &(x, y) in &only_a {
+        let distance = (f64::from(x) - tree_px).hypot(f64::from(y) - tree_py);
+        assert!(
+            distance <= reach,
+            "only in A at ({x}, {y}), away from the tree"
+        );
+    }
+    let [[sx0, sy0], [sx1, sy1]] = common::expected_b::SHED;
+    let (left, top) = site_pixel(bbox, sx0 - 1.0, sy1 + 1.0);
+    let (right, bottom) = site_pixel(bbox, sx1 + 1.0, sy0 - 1.0);
+    for &(x, y) in &only_b {
+        let (x, y) = (f64::from(x), f64::from(y));
+        assert!(
+            (left..=right).contains(&x) && (top..=bottom).contains(&y),
+            "only in B at ({x}, {y}), away from the shed"
+        );
+    }
+    // Open ground and the tallest tree, which haven't changed.
+    let background = background(&image);
+    for (east, north) in [(20.0, 10.0), (80.0, 15.0), (21.0, 44.0)] {
+        let (x, y) = site_pixel(bbox, east, north);
+        let near: Vec<_> = (-2..=2)
+            .flat_map(|dy| (-2..=2).map(move |dx| (dx, dy)))
+            .filter_map(|(dx, dy)| {
+                kind(
+                    image.at((x as i32 + dx) as u32, (y as i32 + dy) as u32),
+                    background,
+                )
+            })
+            .collect();
+        assert!(
+            !near.is_empty() && near.iter().all(|&kind| kind == Kind::Both),
+            "at {east}, {north} m: {near:?}"
+        );
+    }
+    assert_matches_golden("difference_top", &image);
+}
+
+/// The default view of the same: the shed (west) and the removed tree
+/// (east of it) stand out, as only in B and only in A.
+#[test]
+fn difference_from_the_south_should_show_the_shed_west_of_the_removed_tree() {
+    let Some(image) = render_compared("difference_default", &common::fixture_b(), &DIFFERENCE)
+    else {
+        return;
+    };
+    let (only_a, only_b) = (
+        pixels_of(&image, Kind::OnlyA),
+        pixels_of(&image, Kind::OnlyB),
+    );
+    let both = pixels_of(&image, Kind::Both);
+    eprintln!(
+        "pixels: {} both, {} only in A, {} only in B",
+        both.len(),
+        only_a.len(),
+        only_b.len()
+    );
+    assert!(only_a.len() > 50, "{} pixels only in A", only_a.len());
+    assert!(only_b.len() > 50, "{} pixels only in B", only_b.len());
+    assert!(both.len() > 10 * (only_a.len() + only_b.len()));
+    let mean_x = |pixels: &[(u32, u32)]| {
+        pixels.iter().map(|&(x, _)| f64::from(x)).sum::<f64>() / pixels.len() as f64
+    };
+    assert!(
+        mean_x(&only_b) + 10.0 < mean_x(&only_a),
+        "the shed should be west of the tree"
+    );
+    assert_matches_golden("difference_default", &image);
+}
+
+/// A cloud compared with itself is in both everywhere, with or without the
+/// depth check.
+#[test]
+fn difference_of_a_cloud_with_itself_should_find_nothing_only_in_one() {
+    for (name, flags) in [
+        ("difference_self_depth", &DIFFERENCE[..]),
+        (
+            "difference_self",
+            &[&DIFFERENCE[..2], &DIFFERENCE[4..]].concat()[..],
+        ),
+    ] {
+        let Some(image) = render_compared(name, &common::fixture(), flags) else {
+            return;
+        };
+        let both = pixels_of(&image, Kind::Both).len();
+        let only_a = pixels_of(&image, Kind::OnlyA).len();
+        let only_b = pixels_of(&image, Kind::OnlyB).len();
+        eprintln!("{name}: {both} both, {only_a} only in A, {only_b} only in B");
+        assert!(both > 3_000, "{name}: {both} pixels in both");
+        assert_eq!((only_a, only_b), (0, 0), "{name}");
+    }
+}
+
+/// Without --compare there's nothing to colour by difference. Checked
+/// before looking for a GPU, so this runs without one.
+#[test]
+fn difference_without_a_second_cloud_should_fail() {
+    let dir = common::scratch_dir("golden_render-difference_alone");
+    let output = dir.join("out.png");
+    let fixture = common::fixture();
+    let argv = [
+        "render",
+        fixture.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "--color",
+        "difference",
+    ];
+    let error = copcat::render(&Cli::try_parse_from(argv).unwrap().render).unwrap_err();
+    assert!(error.contains("--compare"), "{error}");
+    assert!(!output.exists());
+}
+
+/// Both clouds drawn together in their own colours, from above: the tree
+/// only A has and the shed only B has both show, where the generator put
+/// them.
+#[test]
+fn two_clouds_should_draw_together_in_one_frame() {
+    let flags = [
+        "--view",
+        "top",
+        "--color",
+        "classification",
+        "--no-edl",
+        "--point-size",
+        "3",
+    ];
+    let Some(image) = render_compared("compare_classification", &common::fixture_b(), &flags)
+    else {
+        return;
+    };
+    let (_, bbox) = drawn(&image);
+    let sample = |east: f64, north: f64| -> [u32; 3] {
+        let (x, y) = site_pixel(bbox, east, north);
+        let mut sum = [0; 3];
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let pixel = image.at((x as i32 + dx) as u32, (y as i32 + dy) as u32);
+                for c in 0..3 {
+                    sum[c] += u32::from(pixel[c]);
+                }
+            }
+        }
+        sum.map(|s| s / 9)
+    };
+    // The removed tree, from A: classification dark green.
+    let [r, g, b] = sample(55.0, 10.0);
+    assert!(g > r + 20 && g > b + 10, "tree at ({r}, {g}, {b})");
+    // The shed, from B: classification red, like the building.
+    let [r, g, b] = sample(38.0, 22.5);
+    assert!(r > g + 40 && r > b + 40, "shed at ({r}, {g}, {b})");
+    assert_matches_golden("compare_classification", &image);
 }
 
 /// The colour most pixels have.

@@ -15,8 +15,8 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
 use crate::camera::{OrbitCamera, Projection};
 use crate::config::{
-    self, Binding, ColorModeName, Config, Connectors, DisplayConfig, EdlConfig, Locations,
-    PerformanceConfig, PointSizeModeName, Warning,
+    self, Binding, ColorModeName, Config, Connectors, DifferenceConfig, DisplayConfig, EdlConfig,
+    Locations, PerformanceConfig, PointSizeModeName, Warning,
 };
 use crate::theme::Theme;
 
@@ -79,6 +79,7 @@ impl From<ColorModeName> for ColorMode {
             ColorModeName::Height => Self::Height,
             ColorModeName::Rgb => Self::Rgb,
             ColorModeName::Classification => Self::Classification,
+            ColorModeName::Difference => Self::Difference,
         }
     }
 }
@@ -89,6 +90,7 @@ impl From<ColorMode> for ColorModeName {
             ColorMode::Height => Self::Height,
             ColorMode::Rgb => Self::Rgb,
             ColorMode::Classification => Self::Classification,
+            ColorMode::Difference => Self::Difference,
         }
     }
 }
@@ -146,6 +148,16 @@ pub(crate) fn apply_settings(config: &Config, settings: &mut Settings, camera: &
     if let Some(radius) = display.edl.radius {
         view.edl.radius_px = radius;
     }
+    let difference = &mut view.difference;
+    if let Some(tolerance) = display.difference.tolerance_px {
+        difference.tolerance_px = tolerance;
+    }
+    if let Some(enabled) = display.difference.depth_enabled {
+        difference.depth_enabled = enabled;
+    }
+    if let Some(tolerance) = display.difference.depth_tolerance {
+        difference.depth_tolerance = tolerance;
+    }
     if let Some(projection) = display.projection {
         camera.set_projection(projection);
     }
@@ -182,6 +194,11 @@ pub(crate) fn current_defaults(view: &ViewSettings, projection: Projection) -> C
                 enabled: Some(view.edl_enabled),
                 strength: Some(view.edl.strength),
                 radius: Some(view.edl.radius_px),
+            },
+            difference: DifferenceConfig {
+                tolerance_px: Some(view.difference.tolerance_px),
+                depth_enabled: Some(view.difference.depth_enabled),
+                depth_tolerance: Some(view.difference.depth_tolerance),
             },
             projection: Some(projection),
         },
@@ -683,6 +700,11 @@ mod tests {
                 max_px: 32.0,
             },
             point_size: 4.5,
+            difference: crate::app::settings::DifferenceSettings {
+                tolerance_px: 3.5,
+                depth_enabled: true,
+                depth_tolerance: 1.25,
+            },
             edl_enabled: false,
             edl: crate::renderer::EdlSettings {
                 radius_px: 2.25,
@@ -702,6 +724,23 @@ mod tests {
         apply_settings(&read, &mut settings, &mut camera);
         assert_eq!(settings.view, view);
         assert_eq!(camera.projection(), Projection::Orthographic);
+    }
+
+    #[test]
+    fn difference_settings_should_apply_and_clamp() {
+        let (config, warnings) = Config::parse(
+            r#"{"display": {"colorMode": "difference",
+                "difference": {"tolerancePx": 12, "depthEnabled": true, "depthTolerance": 0.25}}}"#,
+            None,
+        );
+        assert_eq!(warnings.len(), 1, "the tolerance is clamped: {warnings:?}");
+        let mut settings = Settings::default();
+        apply_settings(&config, &mut settings, &mut OrbitCamera::default());
+        assert_eq!(settings.view.color_mode, ColorMode::Difference);
+        let difference = settings.view.difference;
+        assert_eq!(difference.tolerance_px, 8.0);
+        assert!(difference.depth_enabled);
+        assert_eq!(difference.depth_tolerance, 0.25);
     }
 
     #[test]

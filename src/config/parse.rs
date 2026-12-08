@@ -90,6 +90,7 @@ impl Reader<'_> {
                 "minPointSize",
                 "maxPointSize",
                 "edl",
+                "difference",
                 "projection",
             ],
         ) {
@@ -102,6 +103,7 @@ impl Reader<'_> {
                     ("height", ColorModeName::Height),
                     ("rgb", ColorModeName::Rgb),
                     ("classification", ColorModeName::Classification),
+                    ("difference", ColorModeName::Difference),
                 ],
             );
             config.display.point_size_mode = self.choice(
@@ -135,6 +137,24 @@ impl Reader<'_> {
                 config.display.edl.strength =
                     self.f32_in(edl, path, "strength", ranges::EDL_STRENGTH);
                 config.display.edl.radius = self.f32_in(edl, path, "radius", ranges::EDL_RADIUS);
+            }
+            if let Some(difference) = self.child(
+                display,
+                path,
+                "difference",
+                &["tolerancePx", "depthEnabled", "depthTolerance"],
+            ) {
+                let path = "display.difference";
+                let config = &mut config.display.difference;
+                config.tolerance_px = self.f32_in(
+                    difference,
+                    path,
+                    "tolerancePx",
+                    ranges::DIFFERENCE_TOLERANCE_PX,
+                );
+                config.depth_enabled = self.bool(difference, path, "depthEnabled");
+                config.depth_tolerance =
+                    self.f32_in(difference, path, "depthTolerance", ranges::DIFFERENCE_DEPTH);
             }
         }
         if let Some(performance) = self.child(top, "", "performance", &["pointBudget", "spacingPx"])
@@ -464,6 +484,22 @@ pub(super) fn to_json(config: &Config) -> Value {
     put(&mut edl, "enabled", display.edl.enabled.map(Value::from));
     put(&mut edl, "strength", display.edl.strength.map(f32_json));
     put(&mut edl, "radius", display.edl.radius.map(f32_json));
+    let mut difference = Map::new();
+    put(
+        &mut difference,
+        "tolerancePx",
+        display.difference.tolerance_px.map(f32_json),
+    );
+    put(
+        &mut difference,
+        "depthEnabled",
+        display.difference.depth_enabled.map(Value::from),
+    );
+    put(
+        &mut difference,
+        "depthTolerance",
+        display.difference.depth_tolerance.map(f32_json),
+    );
     let mut display_json = Map::new();
     put(
         &mut display_json,
@@ -492,6 +528,7 @@ pub(super) fn to_json(config: &Config) -> Value {
         display.max_point_size.map(f32_json),
     );
     put_object(&mut display_json, "edl", edl);
+    put_object(&mut display_json, "difference", difference);
     put(
         &mut display_json,
         "projection",

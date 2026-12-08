@@ -4,6 +4,8 @@
 use eframe::egui;
 
 use crate::camera::OrbitCamera;
+use crate::cloud::PerCloud;
+use crate::difference::DifferenceStyle;
 use crate::gizmo;
 use crate::heights::HeightKind;
 use crate::lod;
@@ -12,8 +14,9 @@ use crate::subcloud::{Footprint, Subcloud};
 use crate::theme::Theme;
 
 use super::camera_input::camera_controls;
+use super::clouds::{Clouds, CloudsMut};
 use super::commands::Command;
-use super::session::{Session, Views};
+use super::session::Views;
 use super::settings::{DiagnosticsSettings, MapStyleSettings, PointSizeMode, ViewSettings};
 use super::subcloud_tool::SubcloudTool;
 use super::survey::Survey;
@@ -35,7 +38,8 @@ pub(crate) struct Viewports {
 pub(crate) struct Scene<'a> {
     pub(crate) renderer: &'a mut PointRenderer,
     pub(crate) viewports: &'a mut Viewports,
-    pub(crate) session: &'a mut Session,
+    /// The open clouds, and which are shown. Every view draws the ones shown.
+    pub(crate) clouds: CloudsMut<'a>,
     pub(crate) settings: &'a ViewSettings,
     /// How the subcloud map draws its points.
     pub(crate) map_style: &'a MapStyleSettings,
@@ -55,7 +59,7 @@ pub(crate) struct Scene<'a> {
 /// they're scaled to physical pixels like the render target.
 pub(crate) fn point_style(
     settings: &ViewSettings,
-    session: &Session,
+    clouds: Clouds<'_>,
     pixels_per_point: f32,
     clip: Option<Footprint>,
     theme: &Theme,
@@ -69,24 +73,27 @@ pub(crate) fn point_style(
             max_px: adaptive.max_px * pixels_per_point,
             target_spacing_px: settings.lod_for_view(pixels_per_point).target_spacing_px,
         }),
-        color: session.point_color(settings.color_mode),
-        height: session.shown,
+        color: clouds.point_colors(settings.color_mode),
+        height: clouds.heights(),
         edl: settings.edl_enabled.then_some(EdlSettings {
             radius_px: settings.edl.radius_px * pixels_per_point,
             ..settings.edl
         }),
         clip,
         background: theme.viewport_background(),
+        difference: clouds.difference(settings, pixels_per_point, theme),
     }
 }
 
 /// Point style for the subcloud map: its own size and shading from `map`,
-/// whatever the 3D view's are, coloured like the 3D view. Nothing is
-/// clipped: the map shows the whole cloud around the subcloud.
+/// whatever the 3D view's are, coloured like the 3D view (`color`, or
+/// `difference` if set). Nothing is clipped: the map shows the whole cloud
+/// around the subcloud.
 pub(crate) fn map_point_style(
     map: &MapStyleSettings,
-    color: PointColor,
-    height: HeightKind,
+    color: PerCloud<PointColor>,
+    height: PerCloud<HeightKind>,
+    difference: Option<DifferenceStyle>,
     pixels_per_point: f32,
     theme: &Theme,
 ) -> PointStyle {
@@ -102,16 +109,19 @@ pub(crate) fn map_point_style(
         }),
         clip: None,
         background: theme.viewport_background(),
+        difference,
     }
 }
 
 impl Scene<'_> {
     /// The subcloud map's point style (see [`map_point_style`]).
     pub(crate) fn map_style(&self, pixels_per_point: f32) -> PointStyle {
+        let clouds = self.clouds.as_ref();
         map_point_style(
             self.map_style,
-            self.session.point_color(self.settings.color_mode),
-            self.session.shown,
+            clouds.point_colors(self.settings.color_mode),
+            clouds.heights(),
+            clouds.difference(self.settings, pixels_per_point, self.theme),
             pixels_per_point,
             self.theme,
         )
@@ -120,15 +130,15 @@ impl Scene<'_> {
     pub(crate) fn style(&self, pixels_per_point: f32, clip: Option<Footprint>) -> PointStyle {
         point_style(
             self.settings,
-            self.session,
+            self.clouds.as_ref(),
             pixels_per_point,
             clip,
             self.theme,
         )
     }
 
-    /// Draws the selected nodes (and debug bounds, and survey points the
-    /// cloud may hide) into the main viewport.
+    /// Draws the shown clouds' selected nodes (and debug bounds, and survey
+    /// points the clouds may hide) into the main viewport.
     pub(crate) fn render_main(
         &mut self,
         area: &ViewArea,
@@ -136,20 +146,44 @@ impl Scene<'_> {
         clip: Option<Footprint>,
     ) -> egui::TextureId {
         survey_overlay::prepare(self, area, camera, clip.as_ref());
+        let clouds = self.clouds.as_ref();
         let lines = if self.diagnostics.show_bounds {
-            self.session
-                .bounds_lines(self.renderer, self.diagnostics.show_loaded_bounds)
+            clouds.bounds_lines(self.renderer, self.diagnostics.show_loaded_bounds)
         } else {
             Vec::new()
         };
+        let visible = clouds.ids(|session| &session.selection.keys);
         let style = self.style(area.pixels_per_point, clip);
         self.renderer.render(
             &mut self.viewports.main,
             area.size_px,
             camera,
             &style,
-            &self.session.selection.keys,
+            &visible,
             &lines,
+        )
+    }
+
+    /// Draws the shown clouds' map nodes into the map's viewport, with
+    /// `camera` looking down from above.
+    pub(crate) fn render_map(
+        &mut self,
+        size_px: [u32; 2],
+        camera: &OrbitCamera,
+        pixels_per_point: f32,
+    ) -> egui::TextureId {
+        let style = self.map_style(pixels_per_point);
+        let visible = self
+            .clouds
+            .as_ref()
+            .ids(|session| &session.map_selection.keys);
+        self.renderer.render(
+            &mut self.viewports.map,
+            size_px,
+            camera,
+            &style,
+            &visible,
+            &[],
         )
     }
 }
@@ -248,10 +282,10 @@ pub(crate) fn explore_view(
 ) -> Option<Subcloud> {
     let area = ViewArea::allocate(ui);
     let drawing = tool.is_active();
-    let drawn = tool.interact(ui, &area, camera, scene.session);
+    let drawn = tool.interact(ui, &area, camera, scene.clouds.as_ref().ground());
     let input = camera_controls(ui, &area.response, camera, !drawing);
     if input.reset {
-        let (min, max) = scene.session.octree.bounds();
+        let (min, max) = scene.clouds.as_ref().bounds();
         camera.frame_bounds(min, max);
     }
     // A touchpad pinch zooms like scrolling. (So does Ctrl+scroll, which
@@ -266,7 +300,7 @@ pub(crate) fn explore_view(
         export: scene.export_view,
     };
     let lod = scene.settings.lod_for_view(area.pixels_per_point);
-    scene.session.update(scene.renderer, views, &lod);
+    scene.clouds.update(scene.renderer, views, &lod);
     let texture_id = scene.render_main(&area, camera, None);
     area.paint(ui, texture_id, scene.image_aspect, scene.theme);
     survey_overlay::show(ui, &area, camera, scene, None, !drawing);
@@ -289,7 +323,7 @@ pub(crate) fn show_gizmo(
         egui::Vec2::splat(gizmo::SIZE),
     );
     let colors = scene.theme.axis_colors();
-    gizmo::show(ui, rect, camera, colors, scene.session.info.crs);
+    gizmo::show(ui, rect, camera, colors, scene.clouds.a.info.crs);
 }
 
 /// The part of a view of `rect` that an image of `aspect` (width / height)
@@ -312,8 +346,9 @@ mod tests {
     fn map_style(settings: &Settings) -> PointStyle {
         map_point_style(
             &settings.map,
-            PointColor::Classification,
-            HeightKind::Elevation,
+            PerCloud::both(PointColor::Classification),
+            PerCloud::both(HeightKind::Elevation),
+            None,
             2.0,
             &Theme::default(),
         )

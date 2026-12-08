@@ -1,9 +1,10 @@
 //! COPC file locations, metadata and coordinate conversion.
 
+use std::ops::{Index, IndexMut};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use copc_streaming::{CopcError, CopcHeader};
+use copc_streaming::{CopcError, CopcHeader, VoxelKey};
 use glam::Vec3;
 
 use crate::crs::{self, CrsKind};
@@ -45,12 +46,17 @@ pub struct CloudInfo {
     pub total_points: u64,
     pub bounds_min: [f64; 3],
     pub bounds_max: [f64; 3],
-    /// Centre of the COPC octree. Every position on the GPU is relative to this.
+    /// Where local coordinates start: every position on the GPU is relative
+    /// to this. The octree's centre for a cloud opened on its own, and the
+    /// primary cloud's for a cloud compared with it, so both share one frame.
     ///
     /// Georeferenced coordinates (e.g. UTM eastings of ~600,000 m) only keep
     /// ~6 cm of precision in an `f32`, which the GPU needs. Subtracting the
-    /// origin in `f64` first keeps sub-millimetre precision near the site.
+    /// origin in `f64` first keeps sub-millimetre precision near the origin,
+    /// so a compared cloud stays precise as long as it overlaps the primary.
     pub origin: [f64; 3],
+    /// Centre of the file's own COPC octree, in the file's coordinates.
+    pub octree_centre: [f64; 3],
     /// Time to read the header and the whole octree hierarchy.
     pub open_time: Duration,
     /// Whether the point format stores RGB colour.
@@ -79,6 +85,7 @@ impl CloudInfo {
             bounds_min: [bounds.min.x, bounds.min.y, bounds.min.z],
             bounds_max: [bounds.max.x, bounds.max.y, bounds.max.z],
             origin: header.copc_info().center,
+            octree_centre: header.copc_info().center,
             open_time,
             has_rgb: las_header.point_format().has_color,
             extra_dimensions,
@@ -106,6 +113,95 @@ impl CloudInfo {
     pub fn local_bounds(&self) -> (Vec3, Vec3) {
         let to_local = |p: [f64; 3]| Vec3::from_array(to_local(p, self.origin));
         (to_local(self.bounds_min), to_local(self.bounds_max))
+    }
+
+    /// The octree's centre in local coordinates: zero unless the cloud was
+    /// opened in another cloud's frame.
+    pub fn local_octree_centre(&self) -> Vec3 {
+        Vec3::from_array(to_local(self.octree_centre, self.origin))
+    }
+
+    /// Whether this cloud's bounding box and `other`'s overlap seen from
+    /// above. Clouds in the same coordinate system usually do; ones that
+    /// don't may be in different systems, or far apart.
+    pub fn overlaps_xy(&self, other: &CloudInfo) -> bool {
+        (0..2).all(|axis| {
+            self.bounds_min[axis] <= other.bounds_max[axis]
+                && other.bounds_min[axis] <= self.bounds_max[axis]
+        })
+    }
+}
+
+/// Which of the open clouds something belongs to. Up to two clouds are open
+/// at once, in one coordinate frame: the primary cloud and one to compare
+/// with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloudSlot {
+    /// The primary cloud, opened first. Its octree centre is the origin of
+    /// local coordinates.
+    A,
+    /// The comparison cloud, decoded in A's frame.
+    B,
+}
+
+impl CloudSlot {
+    pub const ALL: [Self; 2] = [Self::A, Self::B];
+
+    /// What the layers list calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+        }
+    }
+}
+
+/// One value for each of the two clouds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PerCloud<T> {
+    pub a: T,
+    pub b: T,
+}
+
+impl<T: Clone> PerCloud<T> {
+    /// The same value for both clouds.
+    pub fn both(value: T) -> Self {
+        Self {
+            a: value.clone(),
+            b: value,
+        }
+    }
+}
+
+impl<T> Index<CloudSlot> for PerCloud<T> {
+    type Output = T;
+    fn index(&self, slot: CloudSlot) -> &T {
+        match slot {
+            CloudSlot::A => &self.a,
+            CloudSlot::B => &self.b,
+        }
+    }
+}
+
+impl<T> IndexMut<CloudSlot> for PerCloud<T> {
+    fn index_mut(&mut self, slot: CloudSlot) -> &mut T {
+        match slot {
+            CloudSlot::A => &mut self.a,
+            CloudSlot::B => &mut self.b,
+        }
+    }
+}
+
+/// A node of one of the open clouds: what the renderer keeps nodes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId {
+    pub cloud: CloudSlot,
+    pub key: VoxelKey,
+}
+
+impl NodeId {
+    pub fn new(cloud: CloudSlot, key: VoxelKey) -> Self {
+        Self { cloud, key }
     }
 }
 
@@ -195,6 +291,46 @@ mod tests {
     fn parse_should_reject_blank_input() {
         let error = Location::parse("   ").unwrap_err();
         assert_eq!(error.to_string(), "no file path or URL given");
+    }
+
+    /// A cloud covering `min` to `max` (east, north), 10 m tall.
+    fn info(min: [f64; 2], max: [f64; 2]) -> CloudInfo {
+        CloudInfo {
+            source: "site.copc.laz".to_owned(),
+            total_points: 1,
+            bounds_min: [min[0], min[1], 0.0],
+            bounds_max: [max[0], max[1], 10.0],
+            origin: [0.0; 3],
+            octree_centre: [0.0; 3],
+            open_time: Duration::ZERO,
+            has_rgb: false,
+            extra_dimensions: Vec::new(),
+            heights: HeightSources::default(),
+            crs: None,
+        }
+    }
+
+    #[test]
+    fn overlaps_xy_should_be_true_for_clouds_sharing_ground() {
+        let a = info([500_000.0, 5_400_000.0], [500_100.0, 5_400_060.0]);
+        let b = info([500_090.0, 5_400_050.0], [500_200.0, 5_400_100.0]);
+        assert!(a.overlaps_xy(&b) && b.overlaps_xy(&a));
+    }
+
+    #[test]
+    fn overlaps_xy_should_be_false_for_clouds_apart_on_either_axis() {
+        let a = info([500_000.0, 5_400_000.0], [500_100.0, 5_400_060.0]);
+        let east = info([500_200.0, 5_400_000.0], [500_300.0, 5_400_060.0]);
+        let north = info([500_000.0, 5_400_100.0], [500_100.0, 5_400_160.0]);
+        assert!(!a.overlaps_xy(&east) && !a.overlaps_xy(&north));
+    }
+
+    #[test]
+    fn local_octree_centre_should_be_the_centre_relative_to_the_frame() {
+        let mut b = info([0.0; 2], [1.0; 2]);
+        b.origin = [500_000.0, 5_400_000.0, 100.0];
+        b.octree_centre = [500_050.5, 5_399_990.0, 100.0];
+        assert_eq!(b.local_octree_centre(), Vec3::new(50.5, -10.0, 0.0));
     }
 
     #[test]

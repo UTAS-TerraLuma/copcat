@@ -10,6 +10,10 @@ use clap::Parser;
 struct Args {
     /// A COPC file path or URL to load on startup.
     source: Option<String>,
+    /// A second COPC file path or URL to compare with the first, in its
+    /// coordinates, once it has opened.
+    #[arg(long, value_name = "SOURCE", requires = "source")]
+    compare: Option<String>,
     #[command(flatten)]
     heights: copcat::HeightSettings,
 }
@@ -19,5 +23,5 @@ fn main() -> eframe::Result {
     let args = Args::parse();
     // Once ever: adds the viewer to the Start Menu or the app launcher.
     copcat::integrate::register_on_first_run();
-    copcat::run_viewer(args.source, args.heights)
+    copcat::run_viewer(args.source, args.compare, args.heights)
 }

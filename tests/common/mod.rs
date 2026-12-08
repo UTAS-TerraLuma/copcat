@@ -21,6 +21,31 @@ pub fn fixture() -> PathBuf {
     data_dir().join("fixture.copc.laz")
 }
 
+/// The fixture changed, to compare with it. See `tests/data/README.md`.
+pub fn fixture_b() -> PathBuf {
+    data_dir().join("fixture-b.copc.laz")
+}
+
+/// What `tests/data/generate_fixture.py b` put in fixture B: the fixture
+/// without its smallest tree, plus a shed, with the same bounds.
+pub mod expected_b {
+    pub const POINTS: u64 = 7621;
+    /// (class, count): ground, low vegetation, high vegetation, building.
+    pub const CLASSES: [(u32, usize); 4] = [(2, 3969), (3, 400), (5, 1984), (6, 1268)];
+    /// Points of the fixture's that B doesn't have: the removed tree's.
+    pub const ONLY_IN_A: usize = 481;
+    /// Points of B's that the fixture doesn't have: the shed's.
+    pub const ONLY_IN_B: usize = 363;
+    /// The removed tree's trunk, in metres from the south-west corner.
+    pub const REMOVED_TREE: [f64; 2] = [55.0, 10.0];
+    /// How far its points reach from the trunk.
+    pub const REMOVED_TREE_RADIUS: f64 = 3.6;
+    /// The shed's footprint, from the south-west corner: min and max X, Y.
+    pub const SHED: [[f64; 2]; 2] = [[35.0, 20.0], [41.0, 25.0]];
+    /// Its roof's height above the ground at its south-west corner.
+    pub const SHED_HEIGHT: f64 = 3.0;
+}
+
 /// What `tests/data/generate_fixture.py` put in the fixture.
 pub mod expected {
     pub const POINTS: u64 = 7739;

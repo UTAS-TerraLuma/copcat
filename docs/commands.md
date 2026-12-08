@@ -65,6 +65,16 @@ bound in `keybindings`.
 | Add survey points from path… (type the path in the palette) | | `points.add_path` | yes |
 | Toggle survey points panel (also **View**) | | `view.toggle_points` | yes |
 
+### Comparing
+
+| Command | Shortcut | Id | In the palette |
+|---|---|---|---|
+| Compare with file… | | `compare.open` | yes |
+| Compare with URL… | | `compare.open_url` | yes |
+| Close comparison | | `compare.close` | yes |
+| Show or hide cloud A | | `layers.toggle_a` | yes |
+| Show or hide cloud B | | `layers.toggle_b` | yes |
+
 ### View
 
 | Command | Shortcut | Id | In the palette |
@@ -88,6 +98,7 @@ bound in `keybindings`.
 | Colour by height | | `display.color_height` | yes |
 | Colour by RGB | | `display.color_rgb` | yes |
 | Colour by classification | | `display.color_class` | yes |
+| Colour by difference between the clouds | | `display.color_difference` | yes |
 
 ### Export
 

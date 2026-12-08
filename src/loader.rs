@@ -104,8 +104,33 @@ pub struct Loader {
 }
 
 impl Loader {
-    /// Opens `source`, reading heights from where `heights` says.
+    /// Opens `source`, reading heights from where `heights` says. Positions
+    /// are relative to the file's octree centre.
     pub fn spawn(source: String, heights: HeightSettings, ctx: egui::Context) -> Self {
+        Self::start(source, heights, ctx, None)
+    }
+
+    /// Opens `source` like [`Loader::spawn`], but with positions (and
+    /// heights) relative to `origin`, in the file's coordinates, instead of
+    /// its own octree centre: another cloud's, so both are in one frame.
+    ///
+    /// An `f32` keeps sub-millimetre precision only near the origin, which is
+    /// fine for clouds that overlap; one kilometres away loses some.
+    pub fn spawn_in_frame(
+        source: String,
+        heights: HeightSettings,
+        ctx: egui::Context,
+        origin: [f64; 3],
+    ) -> Self {
+        Self::start(source, heights, ctx, Some(origin))
+    }
+
+    fn start(
+        source: String,
+        heights: HeightSettings,
+        ctx: egui::Context,
+        frame: Option<[f64; 3]>,
+    ) -> Self {
         let (request_sender, request_receiver) = mpsc::channel();
         let (event_sender, event_receiver) = mpsc::channel();
         thread::spawn(move || {
@@ -113,7 +138,12 @@ impl Loader {
                 sender: event_sender,
                 ctx,
             };
-            run(&source, &heights, &request_receiver, &events);
+            let opening = Opening {
+                input: &source,
+                heights: &heights,
+                frame,
+            };
+            run(&opening, &request_receiver, &events);
         });
         Self {
             requests: request_sender,
@@ -165,11 +195,20 @@ impl Events {
     }
 }
 
-fn run(input: &str, heights: &HeightSettings, requests: &Receiver<Request>, events: &Events) {
-    let result = match Location::parse(input) {
-        Ok(Location::Http(url)) => serve(HttpSource::new(url), input, heights, requests, events),
+/// What to open, and how.
+struct Opening<'a> {
+    /// The path or URL, as given.
+    input: &'a str,
+    heights: &'a HeightSettings,
+    /// The origin positions are relative to, if not the octree's centre.
+    frame: Option<[f64; 3]>,
+}
+
+fn run(opening: &Opening<'_>, requests: &Receiver<Request>, events: &Events) {
+    let result = match Location::parse(opening.input) {
+        Ok(Location::Http(url)) => serve(HttpSource::new(url), opening, requests, events),
         Ok(Location::File(path)) => match FileSource::open(&path) {
-            Ok(file) => serve(file, input, heights, requests, events),
+            Ok(file) => serve(file, opening, requests, events),
             Err(source) => Err(LoadError::OpenFile { path, source }),
         },
         Err(error) => Err(error),
@@ -186,8 +225,7 @@ fn run(input: &str, heights: &HeightSettings, requests: &Receiver<Request>, even
 /// it with `pollster` on this thread needs no async runtime.
 fn serve<S: ByteSource>(
     source: S,
-    input: &str,
-    heights: &HeightSettings,
+    opening: &Opening<'_>,
     requests: &Receiver<Request>,
     events: &Events,
 ) -> Result<(), LoadError> {
@@ -205,12 +243,24 @@ fn serve<S: ByteSource>(
         .filter(|dimension| dimension.is_number())
         .map(|dimension| dimension.name.clone())
         .collect();
-    let sources = heights.resolve(&names).map_err(LoadError::Heights)?;
+    let sources = opening
+        .heights
+        .resolve(&names)
+        .map_err(LoadError::Heights)?;
     let extra_heights = sources.map(|_, source| match source {
         Some(HeightSource::Extra(name)) => dimensions.iter().find(|d| d.name == *name).cloned(),
         _ => None,
     });
-    let info = CloudInfo::from_header(reader.header(), input, started.elapsed(), names, sources);
+    let mut info = CloudInfo::from_header(
+        reader.header(),
+        opening.input,
+        started.elapsed(),
+        names,
+        sources,
+    );
+    if let Some(frame) = opening.frame {
+        info.origin = frame;
+    }
     let origin = info.origin;
     let copc_info = reader.copc_info();
     let octree = Octree::new(
@@ -221,7 +271,8 @@ fn serve<S: ByteSource>(
             .entries()
             .map(|(key, entry)| (*key, entry.point_count))
             .collect(),
-    );
+    )
+    .centred_at(info.local_octree_centre());
     if !events.send(Event::Opened(Box::new(OpenedCloud { info, octree }))) {
         return Ok(());
     }
@@ -495,14 +546,92 @@ mod tests {
             HeightSettings::default(),
             egui::Context::default(),
         );
+        open_with_root(&loader).1
+    }
+
+    /// What `loader` opened, and its root node.
+    fn open_with_root(loader: &Loader) -> (OpenedCloud, NodeData) {
+        let mut opened = None;
         loop {
             match loader.events.recv_timeout(Duration::from_secs(120)) {
-                Ok(Event::Opened(_)) => loader.want(vec![VoxelKey::ROOT]),
+                Ok(Event::Opened(cloud)) => {
+                    opened = Some(*cloud);
+                    loader.want(vec![VoxelKey::ROOT]);
+                }
                 Ok(Event::Fetching(_)) => {}
-                Ok(Event::Node { result, .. }) => return result.unwrap(),
+                Ok(Event::Node { result, .. }) => {
+                    return (opened.expect("opened first"), result.unwrap());
+                }
                 Ok(Event::Failed(error)) => panic!("{error}"),
                 Err(error) => panic!("{error}"),
             }
+        }
+    }
+
+    /// The synthetic fixture in `tests/data`.
+    fn fixture() -> String {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture.copc.laz").to_owned()
+    }
+
+    /// The fixture opened on its own, then again in the frame of its own
+    /// octree centre moved by `shift` metres.
+    fn fixture_twice(shift: [f64; 3]) -> [(OpenedCloud, NodeData); 2] {
+        let ctx = egui::Context::default();
+        let alone = Loader::spawn(fixture(), HeightSettings::default(), ctx.clone());
+        let alone = open_with_root(&alone);
+        let origin = std::array::from_fn(|i| alone.0.info.origin[i] + shift[i]);
+        let framed = Loader::spawn_in_frame(fixture(), HeightSettings::default(), ctx, origin);
+        [alone, open_with_root(&framed)]
+    }
+
+    /// Every node of `octree` down to level 3.
+    fn keys(octree: &Octree) -> Vec<VoxelKey> {
+        let mut level = vec![VoxelKey::ROOT];
+        let mut keys = Vec::new();
+        for _ in 0..=3 {
+            keys.extend(level.iter().filter(|key| octree.point_count(key).is_some()));
+            level = level.iter().flat_map(|key| key.children()).collect();
+        }
+        keys
+    }
+
+    #[test]
+    fn spawn_in_frame_should_decode_a_cloud_in_its_own_frame_unchanged() {
+        let [(a, a_root), (b, b_root)] = fixture_twice([0.0; 3]);
+        assert_eq!(b.info.origin, a.info.origin);
+        assert_eq!(b.info.local_octree_centre(), glam::Vec3::ZERO);
+        let keys = keys(&a.octree);
+        assert!(keys.len() > 1, "{keys:?}");
+        for key in keys {
+            assert_eq!(b.octree.node_bounds(&key), a.octree.node_bounds(&key));
+        }
+        assert_eq!(b_root.points.positions, a_root.points.positions);
+    }
+
+    #[test]
+    fn spawn_in_frame_should_move_positions_and_nodes_by_the_frames_offset() {
+        let shift = [30.0, -20.0, 5.0];
+        let [(a, a_root), (b, b_root)] = fixture_twice(shift);
+        let offset = glam::Vec3::new(30.0, -20.0, 5.0);
+        // The octree centre is the frame's origin moved back.
+        assert_eq!(b.info.octree_centre, a.info.octree_centre);
+        assert_eq!(b.info.local_octree_centre(), -offset);
+        for key in keys(&a.octree) {
+            let (a_min, a_max) = a.octree.node_bounds(&key);
+            let (b_min, b_max) = b.octree.node_bounds(&key);
+            assert!(
+                b_min.abs_diff_eq(a_min - offset, 1e-3) && b_max.abs_diff_eq(a_max - offset, 1e-3),
+                "{key:?}: {:?} vs {:?}",
+                (a_min, a_max),
+                (b_min, b_max)
+            );
+        }
+        for (a, b) in a_root.points.positions.iter().zip(&b_root.points.positions) {
+            let moved = glam::Vec3::from(*a) - offset;
+            assert!(
+                glam::Vec3::from(*b).abs_diff_eq(moved, 1e-3),
+                "{a:?} vs {b:?}"
+            );
         }
     }
 

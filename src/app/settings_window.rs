@@ -10,11 +10,11 @@ use eframe::egui;
 
 use crate::theme::THEMES;
 
+use super::ViewerApp;
 use super::commands::{Command, SettingsCommand};
 use super::panels::{
     CloudFacts, Fold, choice_combo, folding_section, prop_row, rendering_ui, save_defaults_button,
 };
-use super::{LoadState, ViewerApp};
 
 /// How wide the window starts, in points: as wide as the panel's default.
 const WIDTH: f32 = 340.0;
@@ -27,10 +27,7 @@ impl ViewerApp {
         if !self.settings_window_open {
             return;
         }
-        let cloud = match &self.state {
-            LoadState::Open(session) => Some(CloudFacts::of(session)),
-            _ => None,
-        };
+        let cloud = self.clouds().map(CloudFacts::of);
         let theme = &self.theme;
         let view = &mut self.settings.view;
         let commands = &mut self.pending;
@@ -74,7 +71,13 @@ impl ViewerApp {
                         let fold = Fold::new("settings_rendering", "Default rendering settings")
                             .default_open(true);
                         folding_section(ui, theme, fold, |ui| {
-                            rendering_ui(ui, view, cloud, commands);
+                            rendering_ui(
+                                ui,
+                                view,
+                                cloud.as_ref(),
+                                theme.difference_colors(),
+                                commands,
+                            );
                             ui.separator();
                             save_defaults_button(ui, false, user_file.as_deref(), commands);
                         });

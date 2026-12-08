@@ -16,9 +16,13 @@ use crate::subcloud::Footprint;
 
 /// The shape of a COPC octree: which nodes exist and how many points each holds.
 pub struct Octree {
-    /// Half the side of the root cube. The cube is centred on the local origin,
-    /// because positions are stored relative to the octree centre.
+    /// Half the side of the root cube.
     halfsize: f32,
+    /// The root cube's centre in local coordinates. Zero for a cloud opened
+    /// on its own, whose positions are relative to its octree's centre; a
+    /// cloud compared with another is in the other's frame, so its cube is
+    /// off-centre.
+    centre: Vec3,
     /// Average distance between points in the root node, in metres.
     spacing: f32,
     /// The points' bounding box in local coordinates. Node cubes are clipped
@@ -45,6 +49,7 @@ impl Octree {
     ) -> Self {
         Self {
             halfsize,
+            centre: Vec3::ZERO,
             spacing,
             data_bounds,
             point_counts,
@@ -52,6 +57,12 @@ impl Octree {
             height_extents: PerHeight::default(),
             shown: None,
         }
+    }
+
+    /// The same octree with its root cube centred on `centre` (in local
+    /// coordinates) rather than on the local origin.
+    pub fn centred_at(self, centre: Vec3) -> Self {
+        Self { centre, ..self }
     }
 
     /// Notes the range of every height in a node that's loaded.
@@ -103,13 +114,9 @@ impl Octree {
         self.point_counts.get(key).copied()
     }
 
-    /// The part of the node's cube that can hold points, in local coordinates
-    /// (relative to the octree centre).
+    /// The part of the node's cube that can hold points, in local coordinates.
     pub fn node_bounds(&self, key: &VoxelKey) -> (Vec3, Vec3) {
-        let side = 2.0 * self.halfsize / 2_f32.powi(key.level);
-        let min = Vec3::splat(-self.halfsize)
-            + Vec3::new(key.x as f32, key.y as f32, key.z as f32) * side;
-        let max = min + Vec3::splat(side);
+        let (min, max) = self.shape().node_cube(key);
         // Clamp both corners into the data box. Written as max/min rather than
         // `clamp` so a cube entirely outside it collapses flat instead of panicking.
         let (data_min, data_max) = self.data_bounds;
@@ -154,6 +161,7 @@ impl Octree {
     pub fn shape(&self) -> OctreeShape {
         OctreeShape {
             halfsize: self.halfsize,
+            centre: self.centre,
             spacing: self.spacing,
         }
     }
@@ -164,8 +172,10 @@ impl Octree {
 /// spacing (see [`finer_levels`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OctreeShape {
-    /// Half the side of the root cube, which is centred on the local origin.
+    /// Half the side of the root cube.
     pub halfsize: f32,
+    /// The root cube's centre, in local coordinates (see [`Octree`]).
+    pub centre: Vec3,
     /// Average distance between points in the root node, in metres.
     pub spacing: f32,
 }
@@ -180,9 +190,26 @@ impl OctreeShape {
     /// The centre of a node's whole cube (not clipped to the data), in local
     /// coordinates. Its children split the cube at this point.
     pub fn node_centre(&self, key: &VoxelKey) -> Vec3 {
-        let side = 2.0 * self.halfsize / 2_f32.powi(key.level);
-        Vec3::splat(-self.halfsize)
-            + (Vec3::new(key.x as f32, key.y as f32, key.z as f32) + 0.5) * side
+        let side = self.node_side(key);
+        self.root_min() + (Vec3::new(key.x as f32, key.y as f32, key.z as f32) + 0.5) * side
+    }
+
+    /// A node's whole cube (not clipped to the data), as its lowest and
+    /// highest corners in local coordinates.
+    pub fn node_cube(&self, key: &VoxelKey) -> (Vec3, Vec3) {
+        let side = self.node_side(key);
+        let min = self.root_min() + Vec3::new(key.x as f32, key.y as f32, key.z as f32) * side;
+        (min, min + Vec3::splat(side))
+    }
+
+    /// The length of a node's cube's sides, in metres.
+    fn node_side(&self, key: &VoxelKey) -> f32 {
+        2.0 * self.halfsize / 2_f32.powi(key.level)
+    }
+
+    /// The root cube's lowest corner.
+    fn root_min(&self) -> Vec3 {
+        self.centre - Vec3::splat(self.halfsize)
     }
 }
 
@@ -349,6 +376,15 @@ impl LodSettings {
     pub fn no_finer_than(self, finest_px: f32) -> Self {
         Self {
             target_spacing_px: self.target_spacing_px.max(finest_px),
+            ..self
+        }
+    }
+
+    /// Each of `clouds` clouds' share of these settings, drawn together:
+    /// the whole point budget for one, an even split for two.
+    pub fn shared_by(self, clouds: usize) -> Self {
+        Self {
+            point_budget: self.point_budget / clouds.max(1) as u64,
             ..self
         }
     }
@@ -533,6 +569,29 @@ mod tests {
 
     use super::*;
     use crate::subcloud::{Line, Subcloud};
+
+    fn budget_shared_by(clouds: usize) -> u64 {
+        let settings = LodSettings {
+            point_budget: 5_000_000,
+            ..LodSettings::default()
+        };
+        settings.shared_by(clouds).point_budget
+    }
+
+    #[test]
+    fn shared_by_should_give_one_cloud_the_whole_budget() {
+        assert_eq!(budget_shared_by(1), 5_000_000);
+    }
+
+    #[test]
+    fn shared_by_should_halve_it_for_two_clouds() {
+        assert_eq!(budget_shared_by(2), 2_500_000);
+    }
+
+    #[test]
+    fn shared_by_should_keep_the_budget_with_nothing_shown() {
+        assert_eq!(budget_shared_by(0), 5_000_000);
+    }
 
     const HALFSIZE: f32 = 100.0;
     const VIEWPORT: [u32; 2] = [1000, 1000];
@@ -866,6 +925,42 @@ mod tests {
         let lod = LodSettings::default();
         assert_eq!(lod.no_finer_than(0.5), lod);
         assert_eq!(lod.no_finer_than(3.0).target_spacing_px, 3.0);
+    }
+
+    #[test]
+    fn node_bounds_should_follow_an_off_centre_root_cube() {
+        // A 200 m cube centred 1000 m east and 50 m below the local origin,
+        // as a compared cloud's is in the primary cloud's frame.
+        let centre = Vec3::new(1000.0, 0.0, -50.0);
+        let data = (
+            centre - Vec3::splat(HALFSIZE),
+            centre + Vec3::splat(HALFSIZE),
+        );
+        let octree = Octree::new(HALFSIZE, 10.0, data, HashMap::new()).centred_at(centre);
+        assert_eq!(octree.node_bounds(&VoxelKey::ROOT), data);
+        assert_eq!(
+            octree.node_bounds(&key(1, 1, 0, 1)),
+            (
+                Vec3::new(1000.0, -100.0, -50.0),
+                Vec3::new(1100.0, 0.0, 50.0)
+            )
+        );
+    }
+
+    #[test]
+    fn octree_shape_should_put_node_centres_around_an_off_centre_root() {
+        let centre = Vec3::new(-20.0, 30.0, 5.0);
+        let shape = OctreeShape {
+            centre,
+            ..full_octree(1, 1).shape()
+        };
+        assert_eq!(shape.node_centre(&VoxelKey::ROOT), centre);
+        assert_eq!(
+            shape.node_centre(&key(1, 0, 1, 0)),
+            centre + Vec3::new(-50.0, 50.0, -50.0)
+        );
+        let (min, max) = shape.node_cube(&key(1, 0, 1, 0));
+        assert_eq!((min + max) * 0.5, shape.node_centre(&key(1, 0, 1, 0)));
     }
 
     #[test]

@@ -5,8 +5,9 @@
 //!
 //! A layer drawn on top (the default) is painted by egui over the rendered
 //! image, so the cloud never hides it. Any other layer's markers are drawn
-//! by the renderer, after eye-dome lighting, hidden where the cloud's points
-//! are in front of them ([`prepare`]), counting the gaps between points as
+//! by the renderer, after eye-dome lighting, hidden where the points of any
+//! cloud shown (the open cloud, or the one compared with it) are in front of
+//! them ([`prepare`]), counting the gaps between points as
 //! covered (`markers.wgsl`). The depth under each marker's centre is read
 //! back, so labels, hovering and clicking leave out the markers the cloud
 //! hides. Either way Save image leaves the markers out.
@@ -83,7 +84,8 @@ pub(crate) fn project(view_projection: Mat4, rect: Rect, local: Vec3) -> Option<
 
 /// The markers to draw in a view of `rect`, in drawing order: the shown
 /// points of the shown layers, inside `footprint` if given, that land on
-/// the view. `origin` is the open cloud's.
+/// the view. `origin` is the open (primary) cloud's, whose coordinates a
+/// compared cloud is drawn in too.
 pub(crate) fn markers(
     survey: &Survey,
     origin: [f64; 3],
@@ -243,7 +245,7 @@ pub(crate) fn prepare(
         .any(|layer| layer.visible && !layer.draw_on_top);
     let (discs, probes) = if any {
         let view_projection = camera.view_projection(area.rect.aspect_ratio());
-        let origin = scene.session.info.origin;
+        let origin = scene.clouds.a.info.origin;
         let markers = markers(survey, origin, view_projection, area.rect, footprint);
         occluded_discs(survey, &markers, camera, area.rect, area.pixels_per_point)
     } else {
@@ -259,7 +261,7 @@ pub(crate) fn prepare(
 /// inside `footprint` if given, as in Subcloud mode. A click on a marker
 /// selects it if `can_select` (not while a subcloud tool has the view).
 ///
-/// Markers sit at their file's Z. If the cloud is drawn at height above
+/// Markers sit at their file's Z. If a cloud is drawn at height above
 /// ground (`HeightKind::AboveGround`), its points no longer are, so the
 /// markers float above them by the ground's elevation; that's left as it is.
 pub(crate) fn show(
@@ -280,7 +282,7 @@ pub(crate) fn show(
         ui.ctx().request_repaint();
     }
     let view_projection = camera.view_projection(area.rect.aspect_ratio());
-    let origin = scene.session.info.origin;
+    let origin = scene.clouds.a.info.origin;
     let markers = markers(
         survey,
         origin,

@@ -9,6 +9,7 @@ mod cloud_info;
 mod diagnostics;
 mod display;
 mod heights;
+mod layers;
 mod status;
 mod view;
 mod widgets;
@@ -17,6 +18,7 @@ pub(crate) use cloud_info::cloud_summary;
 pub(crate) use diagnostics::diagnostics_ui;
 pub(crate) use display::{CloudFacts, rendering_ui, save_defaults_button};
 pub(crate) use heights::{HeightsAction, heights_ui};
+pub(crate) use layers::{Comparison, layers_ui};
 pub(crate) use status::{spinner, status_bar};
 pub(crate) use view::view_ui;
 pub(crate) use widgets::{

@@ -11,9 +11,8 @@ struct Uniforms {
     point_size: f32,
     z_min: f32,
     z_max: f32,
-    // Multiplies RGB after unpacking: 1 for 16-bit colour, 257 for files that
-    // store 8-bit values in the 16-bit fields.
-    color_scale: f32,
+    // Keeps the fields after it where renderer.rs has them.
+    _padding: f32,
     // Pixels per metre at 1 m depth (perspective, where clip w is the depth)
     // or at any depth (orthographic, where w is 1).
     pixel_scale: f32,
@@ -34,7 +33,8 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
-// The node being drawn, for adaptive sizes.
+// The node being drawn: where it is, for adaptive sizes, and what differs
+// between its cloud and the other.
 struct Node {
     // Where the node's octants meet.
     centre: vec3<f32>,
@@ -44,6 +44,9 @@ struct Node {
     // or one below it): octants 0 to 3, then 4 to 7. An octant is numbered
     // 1 for upper X + 2 for upper Y + 4 for upper Z.
     finest: array<vec4<f32>, 2>,
+    // Multiplies RGB after unpacking: 1 for 16-bit colour, 257 for files that
+    // store 8-bit values in the 16-bit fields.
+    color_scale: f32,
 };
 
 @group(1) @binding(0) var<uniform> node: Node;
@@ -124,7 +127,7 @@ fn rgb_vertex(
     in_octree: vec3<f32>,
     color: vec4<f32>,
 ) -> VertexOutput {
-    let rgb = min(color.rgb * u.color_scale, vec3(1.0));
+    let rgb = min(color.rgb * node.color_scale, vec3(1.0));
     return point_vertex(vertex_index, position, in_octree, rgb);
 }
 

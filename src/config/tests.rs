@@ -38,6 +38,7 @@ const FULL: &str = r#"{
     "minPointSize": 1.5,
     "maxPointSize": 32.0,
     "edl": { "enabled": false, "strength": 2.0, "radius": 2.5 },
+    "difference": { "tolerancePx": 3.0, "depthEnabled": true, "depthTolerance": 1.5 },
     "projection": "orthographic"
   },
   "performance": { "pointBudget": 2000000, "spacingPx": 4.0 },
@@ -67,6 +68,14 @@ fn a_full_file_should_set_everything() {
     assert_eq!(config.display.edl.enabled, Some(false));
     assert_eq!(config.display.edl.strength, Some(2.0));
     assert_eq!(config.display.edl.radius, Some(2.5));
+    assert_eq!(
+        config.display.difference,
+        DifferenceConfig {
+            tolerance_px: Some(3.0),
+            depth_enabled: Some(true),
+            depth_tolerance: Some(1.5),
+        }
+    );
     assert_eq!(config.display.projection, Some(Projection::Orthographic));
     assert_eq!(config.performance.point_budget, Some(2_000_000));
     assert_eq!(config.performance.spacing_px, Some(4.0));
@@ -227,7 +236,7 @@ fn wrong_types_should_warn_and_be_skipped() {
     assert!(messages.contains(&"display.fill should be a number, not \"lots\"".to_owned()));
     assert!(messages.contains(&"theme should be a string, not 3".to_owned()));
     assert!(messages.contains(
-        &"display.colorMode should be one of \"height\", \"rgb\", \"classification\", not \"rainbow\""
+        &"display.colorMode should be one of \"height\", \"rgb\", \"classification\", \"difference\", not \"rainbow\""
             .to_owned()
     ));
     assert!(messages.contains(&"performance should be an object, not a list".to_owned()));
@@ -702,6 +711,16 @@ fn name() -> impl Strategy<Value = String> {
 }
 
 prop_compose! {
+    fn arb_difference()(
+        tolerance_px in proptest::option::of(in_range(ranges::DIFFERENCE_TOLERANCE_PX)),
+        depth_enabled in proptest::option::of(any::<bool>()),
+        depth_tolerance in proptest::option::of(in_range(ranges::DIFFERENCE_DEPTH)),
+    ) -> DifferenceConfig {
+        DifferenceConfig { tolerance_px, depth_enabled, depth_tolerance }
+    }
+}
+
+prop_compose! {
     fn arb_config()(
         theme in proptest::option::of("[a-z]{1,10}"),
         color_mode in proptest::option::of(proptest::sample::select(ColorModeName::ALL.to_vec())),
@@ -713,6 +732,7 @@ prop_compose! {
         enabled in proptest::option::of(any::<bool>()),
         strength in proptest::option::of(in_range(ranges::EDL_STRENGTH)),
         radius in proptest::option::of(in_range(ranges::EDL_RADIUS)),
+        difference in arb_difference(),
         projection in proptest::option::of(proptest::sample::select(vec![
             Projection::Perspective,
             Projection::Orthographic,
@@ -739,6 +759,7 @@ prop_compose! {
                 min_point_size,
                 max_point_size,
                 edl: EdlConfig { enabled, strength, radius },
+                difference,
                 projection,
             },
             performance: PerformanceConfig { point_budget, spacing_px },
@@ -799,6 +820,7 @@ fn arb_json() -> impl Strategy<Value = serde_json::Value> {
         let keys = prop_oneof![
             Just("display".to_owned()),
             Just("edl".to_owned()),
+            Just("difference".to_owned()),
             Just("connectors".to_owned()),
             Just("stac".to_owned()),
             Just("name".to_owned()),
