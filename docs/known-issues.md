@@ -88,9 +88,11 @@ copcat::renderer::PointRenderer::draw
   runs of a single `copcat render` on the fixture crashed with the same status
   after writing the image. That path has one device, not on WARP by default,
   and it wasn't reproduced in about 15 more runs. It was not investigated.
-- **Whether `tests/golden_render.rs` is exposed on CI.** Its tests each make a
-  device in parallel, and Windows CI selects WARP (`WGPU_ADAPTER_NAME`). It
-  has not been looped on WARP.
+- ~~Whether `tests/golden_render.rs` is exposed on CI.~~ It was: looped on WARP
+  (`WGPU_ADAPTER_NAME="basic render"`, as Windows CI sets) while each render
+  made its own device, it crashed this way in 31 of 36 runs. `copcat::render`
+  now makes one device per process and shares it (see the hang below); after
+  that, 0 crashes in 40 runs.
 - Release builds and other test thread counts.
 
 ### Reproducing
@@ -125,3 +127,28 @@ instead of `ONE_VIEWER_AT_A_TIME`, build, and loop
    report it to wgpu and to Microsoft with the stacks and versions above.
    Microsoft's symbol server would give real function names.
 5. Find out why 3 of the 60 Vulkan runs had test failures.
+
+## Hang in `tests/golden_render.rs` on the NVIDIA driver
+
+**Status:** fixed 2026-12-09 by sharing one device in `copcat::render`
+(`shared_device` in `src/export.rs`).
+
+With every backend enabled (the default) on a machine with an NVIDIA GPU,
+the parallel render tests sometimes stopped making progress: 11 hangs in 30
+runs of the test binary. Each `copcat::render` made its own wgpu instance
+(Vulkan, DX12 and GL) and device, and dropped them at the end. Stacks from a
+hung run, taken with cdb:
+
+- a test thread in `vkCreateDevice` (`wgpu_hal::vulkan::Adapter::open`),
+  inside `nvoglv64.dll`, calling `LoadLibraryExW` and waiting for the loader
+  lock;
+- an exiting thread holding the loader lock (`LdrShutdownThread`), in
+  `nvoglv64!DllMain`, waiting for an SRW lock of the driver's;
+- two test threads in `vkDestroyInstance` waiting on the Vulkan loader's
+  critical section, and other exiting threads waiting for the loader lock.
+
+That is a lock-order inversion inside NVIDIA's Vulkan/OpenGL driver
+(`nvoglv64.dll`, driver 32.0.16.1060), not in copcat or wgpu. It needs
+devices made and dropped on several threads at once: `WGPU_BACKEND=vulkan`
+alone (0 in 30) and `WGPU_BACKEND=dx12` (0 in 30) didn't hang. With one
+device per process: 0 hangs in 60 runs.

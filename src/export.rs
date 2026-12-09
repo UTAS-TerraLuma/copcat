@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use clap::{Args, ValueEnum};
 use copc_streaming::VoxelKey;
@@ -520,7 +521,7 @@ impl RenderArgs {
 pub fn render(args: &RenderArgs) -> Result<(), String> {
     args.check()?;
     let size = [args.width, args.height];
-    let (device, queue) = create_device()?;
+    let (device, queue) = shared_device()?;
     let mut renderer = PointRenderer::headless(device, queue);
     let max = renderer.max_image_size();
     if size.iter().any(|&side| side == 0 || side > max) {
@@ -810,6 +811,17 @@ impl CloudLoader {
         }
         Ok(())
     }
+}
+
+/// The device every [`render`] in this process draws with, made by the first.
+///
+/// One device, not one per call: renders on several threads at once (the
+/// tests) each making and dropping their own wgpu instance and device
+/// deadlock in NVIDIA's Vulkan and OpenGL driver and crash WARP. See
+/// docs/known-issues.md.
+fn shared_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+    static DEVICE: OnceLock<Result<(wgpu::Device, wgpu::Queue), String>> = OnceLock::new();
+    DEVICE.get_or_init(create_device).clone()
 }
 
 /// A GPU device with no window, allowing images as big as the GPU can draw.
