@@ -9,6 +9,7 @@ mod cloud;
 mod config;
 mod crs;
 mod difference;
+mod dimensions;
 mod export;
 mod format;
 mod gizmo;

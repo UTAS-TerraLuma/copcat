@@ -107,6 +107,35 @@ they aren't saved in the settings files.
 `copcat render --color classification --hide-class 7,18` does the same (the classes
 comma-separated, or the flag repeated), and **Copy as command** writes it.
 
+## Colouring by a dimension
+
+**Colour: Dimension** colours each point by the value of one of its dimensions, on the
+viridis ramp (dark purple to yellow). The **Dimension** drop-down lists those the file
+has: intensity, return number, number of returns, scan angle, user data, point source
+ID, GPS time and NIR (the last two only if its point format has them), then every
+numeric extra-bytes dimension, such as a classifier's confidence. Intensity comes first.
+Only the dimension chosen is read from the file: choosing another reads the points
+again.
+
+With **Automatic range** ticked, the ramp runs from the 2nd to the 98th percentile of
+the values loaded so far, so a few saturated or stray points don't squash the rest
+into one colour; a dimension with only a few distinct values (return numbers, say)
+uses them all. Untick it to type or drag your own **Min** and **Max**; a Min above Max
+runs the ramp backwards. When comparing, both clouds share the dimension and the range,
+so the same value is the same colour in each; a cloud without the dimension is drawn
+grey, and the panel says so. The dimension and range last until the viewer closes
+(the colour mode itself is saved with the other settings).
+
+From the command line, `--color dimension` colours by intensity, or by the dimension
+named with `--dimension` (its name as listed, in any case, or as `copcat render`'s
+names: `intensity`, `return-number`, `scan-angle`, `gps-time` and so on), over the
+automatic range or `--dimension-range MIN,MAX`. **Copy as command** writes both:
+
+```sh
+copcat render cloud.copc.laz -o confidence.png --color dimension \
+  --dimension Confidence --dimension-range=0.2,0.9
+```
+
 ## Comparing two clouds
 
 With a cloud open, **File > Compare with file…** or **Compare with URL…** opens a
@@ -268,7 +297,7 @@ Every key, with its default:
 {
   "theme": "graphite-dark",         // or "graphite-light"
   "display": {
-    "colorMode": "rgb",             // "height", "rgb", "classification" or "difference"
+    "colorMode": "rgb",             // "height", "rgb", "classification", "dimension" or "difference"
     "pointSizeMode": "fixed",       // or "adaptive"; see below
     "fill": 1.5,                    // adaptive: size per point spacing, 0.5 to 4
     "minPointSize": 1.0,            // adaptive: smallest, 0.5 to 8 (logical pixels)
@@ -348,7 +377,7 @@ the subcloud tools and the views from each side). The commands are:
 | `view.retry_failed_nodes` | Retry failed nodes | |
 | `view.toggle_diagnostics` | Toggle diagnostics | Ctrl+Shift+D |
 | `display.toggle_edl` | Toggle eye-dome lighting | |
-| `display.color_height`, `display.color_rgb`, `display.color_class`, `display.color_difference` | Colour by height, RGB, classification, difference between the clouds | |
+| `display.color_height`, `display.color_rgb`, `display.color_class`, `display.color_dimension`, `display.color_difference` | Colour by height, RGB, classification, a dimension (intensity, …), difference between the clouds | |
 | `export.save_image` | Save image… | Ctrl+S |
 | `export.copy_command` | Copy render command | |
 | `settings.open` | Settings… (the Settings window) | |

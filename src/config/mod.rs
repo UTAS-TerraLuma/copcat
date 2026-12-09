@@ -151,14 +151,17 @@ pub enum ColorModeName {
     Height,
     Rgb,
     Classification,
+    /// By a dimension, such as intensity: which is chosen in the viewer.
+    Dimension,
     Difference,
 }
 
 impl ColorModeName {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Height,
         Self::Rgb,
         Self::Classification,
+        Self::Dimension,
         Self::Difference,
     ];
 
@@ -167,6 +170,7 @@ impl ColorModeName {
             Self::Height => "height",
             Self::Rgb => "rgb",
             Self::Classification => "classification",
+            Self::Dimension => "dimension",
             Self::Difference => "difference",
         }
     }

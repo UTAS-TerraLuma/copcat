@@ -8,6 +8,7 @@ use copc_streaming::{CopcError, CopcHeader, VoxelKey};
 use glam::Vec3;
 
 use crate::crs::{self, CrsKind};
+use crate::dimensions::{self, ScalarDimension};
 use crate::heights::{self, ExtraDimension, HeightKind, HeightSource, HeightSources};
 
 /// Where a COPC file lives, parsed from the text the user pasted.
@@ -65,6 +66,9 @@ pub struct CloudInfo {
     pub extra_dimensions: Vec<String>,
     /// Where each height was read from.
     pub heights: HeightSources,
+    /// The dimensions points can be coloured by: the point format's, then
+    /// the extra dimensions that are numbers.
+    pub dimensions: Vec<ScalarDimension>,
     /// The kind of coordinate system, if the file says.
     pub crs: Option<CrsKind>,
 }
@@ -79,6 +83,12 @@ impl CloudInfo {
     ) -> Self {
         let las_header = header.las_header();
         let bounds = las_header.bounds();
+        let format = las_header.point_format();
+        let dimensions = dimensions::available(
+            format.has_gps_time,
+            format.has_nir,
+            &self::extra_dimensions(header),
+        );
         Self {
             source: source.trim().to_owned(),
             total_points: las_header.number_of_points(),
@@ -90,6 +100,7 @@ impl CloudInfo {
             has_rgb: las_header.point_format().has_color,
             extra_dimensions,
             heights,
+            dimensions,
             crs: crs_kind(header),
         }
     }
@@ -306,6 +317,7 @@ mod tests {
             has_rgb: false,
             extra_dimensions: Vec::new(),
             heights: HeightSources::default(),
+            dimensions: Vec::new(),
             crs: None,
         }
     }

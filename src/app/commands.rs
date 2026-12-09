@@ -360,6 +360,11 @@ impl Command {
             Self::SetColorMode(ColorMode::Classification) => {
                 info("display.color_class", "Colour by classification", None)
             }
+            Self::SetColorMode(ColorMode::Dimension) => info(
+                "display.color_dimension",
+                "Colour by dimension (intensity, …)",
+                None,
+            ),
             Self::SetColorMode(ColorMode::Difference) => info(
                 "display.color_difference",
                 "Colour by difference between the clouds",

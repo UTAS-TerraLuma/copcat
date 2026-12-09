@@ -8,6 +8,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::camera::OrbitCamera;
+use crate::dimensions::ScalarDimension;
 use crate::export::{self, CameraArgs, ColorArg, PointSizeArg, RenderArgs, StyleArgs};
 use crate::heights::HeightSettings;
 use crate::lod;
@@ -101,10 +102,14 @@ impl ViewerApp {
         };
         // Only what's on screen: B if it's shown with A.
         let compare = clouds.b.filter(|_| clouds.visible.b);
+        let dimension = self.dimension.style.as_ref().map(|style| &style.dimension);
         let args = render_args(
-            clouds.a,
-            compare,
+            ShownClouds {
+                session: clouds.a,
+                compare,
+            },
             &self.settings.view,
+            dimension,
             &self.heights,
             &camera,
             size,
@@ -134,6 +139,7 @@ impl ViewerApp {
             let style = point_style(
                 &self.settings.view,
                 clouds.as_ref(),
+                self.dimension.style.as_ref(),
                 job.pixels_per_point,
                 job.clip,
                 &self.theme,
@@ -306,18 +312,28 @@ pub(crate) fn framed_camera(
     framed
 }
 
-/// `copcat render` arguments for `camera`'s view of `session`, and of
-/// `compare` drawn with it, with these settings.
+/// The clouds a `copcat render` command draws.
+#[derive(Clone, Copy)]
+pub(crate) struct ShownClouds<'a> {
+    pub(crate) session: &'a Session,
+    /// Drawn with `session`, in its coordinates.
+    pub(crate) compare: Option<&'a Session>,
+}
+
+/// `copcat render` arguments for `camera`'s view of `clouds` with these
+/// settings, coloured by `dimension` while colouring by one.
 pub(crate) fn render_args(
-    session: &Session,
-    compare: Option<&Session>,
+    clouds: ShownClouds<'_>,
     settings: &ViewSettings,
+    dimension: Option<&ScalarDimension>,
     heights: &HeightSettings,
     camera: &OrbitCamera,
     size: [u32; 2],
     pixels_per_point: f32,
 ) -> RenderArgs {
+    let ShownClouds { session, compare } = clouds;
     let [width, height] = size;
+    let colouring_by_dimension = settings.color_mode == ColorMode::Dimension;
     RenderArgs {
         source: session.info.source.clone(),
         compare: compare.map(|compare| compare.info.source.clone()),
@@ -330,12 +346,17 @@ pub(crate) fn render_args(
                 ColorMode::Rgb => ColorArg::Rgb,
                 ColorMode::Height => ColorArg::Height,
                 ColorMode::Classification => ColorArg::Classification,
+                ColorMode::Dimension => ColorArg::Dimension,
                 // As the view falls back with nothing to compare.
                 ColorMode::Difference if compare.is_none() => ColorArg::Height,
                 ColorMode::Difference => ColorArg::Difference,
             },
             difference_tolerance: settings.difference.tolerance_px * pixels_per_point,
             hide_class: settings.class_filter().hidden().collect(),
+            dimension: dimension
+                .filter(|_| colouring_by_dimension)
+                .map(|dimension| dimension.name().to_owned()),
+            dimension_range: settings.dimension_range.filter(|_| colouring_by_dimension),
             difference_depth: settings
                 .difference
                 .depth_enabled

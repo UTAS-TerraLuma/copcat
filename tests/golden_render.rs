@@ -620,6 +620,112 @@ fn two_clouds_should_draw_together_in_one_frame() {
     assert_matches_golden("compare_classification", &image);
 }
 
+/// The average colour of the 5 x 5 pixels around a point given in metres
+/// from the site's south-west corner, in a top view framed like `bbox`.
+fn site_colour(image: &Rgb, bbox: [u32; 4], east: f64, north: f64) -> [u32; 3] {
+    let (x, y) = site_pixel(bbox, east, north);
+    let mut sum = [0; 3];
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            let pixel = image.at((x as i32 + dx) as u32, (y as i32 + dy) as u32);
+            for c in 0..3 {
+                sum[c] += u32::from(pixel[c]);
+            }
+        }
+    }
+    sum.map(|s| s / 25)
+}
+
+/// Coloured by intensity from above, over the automatic range: the bright
+/// roof (4000) is at the yellow end of viridis and the dark trees (200 to
+/// 500) at the purple end, though 1% of points are saturated at 65535.
+#[test]
+fn intensity_from_above_should_ramp_from_the_trees_to_the_roof() {
+    let flags = [
+        "--view",
+        "top",
+        "--color",
+        "dimension",
+        "--no-edl",
+        "--point-size",
+        "3",
+    ];
+    let Some(image) = render_source("top_intensity", &common::fixture_dims(), &flags) else {
+        return;
+    };
+    let (_, bbox) = drawn(&image);
+    let [r, g, b] = site_colour(&image, bbox, 21.0, 44.0);
+    assert!(r > b + 60 && g > b + 60, "roof at ({r}, {g}, {b})");
+    let [r, g, b] = site_colour(&image, bbox, 80.0, 15.0);
+    assert!(b > g + 20 && r < 120, "tree at ({r}, {g}, {b})");
+    assert_matches_golden("top_intensity", &image);
+
+    // The full range, 200 to 65535, as the saturated points stretch it to:
+    // then the roof is dark too.
+    let full = [&flags[..], &["--dimension-range", "200,65535"]].concat();
+    let Some(image) = render_source("top_intensity_full", &common::fixture_dims(), &full) else {
+        return;
+    };
+    let [r, g, b] = site_colour(&image, bbox, 21.0, 44.0);
+    assert!(b > g + 20 && r < 120, "roof at ({r}, {g}, {b})");
+}
+
+/// Coloured by the extra-bytes dimension Confidence, from the south: it
+/// falls from 0.95 in the west to 0.35 in the east, so the ground runs from
+/// yellow to blue.
+#[test]
+fn an_extra_bytes_dimension_should_colour_the_points() {
+    let flags = ["--color", "dimension", "--dimension", "Confidence"];
+    let default = [&flags[..], &["--point-size", "2"]].concat();
+    let Some(image) = render_source("default_confidence", &common::fixture_dims(), &default) else {
+        return;
+    };
+    let (count, _) = drawn(&image);
+    assert!((3_000..40_000).contains(&count), "{count} pixels drawn");
+    assert_matches_golden("default_confidence", &image);
+
+    let top = [
+        &flags[..],
+        &["--view", "top", "--no-edl", "--point-size", "3"],
+    ]
+    .concat();
+    let Some(image) = render_source("top_confidence", &common::fixture_dims(), &top) else {
+        return;
+    };
+    let (_, bbox) = drawn(&image);
+    let [r, g, b] = site_colour(&image, bbox, 4.0, 20.0);
+    assert!(r > b + 60 && g > b + 60, "west ground at ({r}, {g}, {b})");
+    let [r, g, b] = site_colour(&image, bbox, 96.0, 50.0);
+    assert!(b > r + 40, "east ground at ({r}, {g}, {b})");
+}
+
+/// A dimension none of the clouds has is an error naming the ones there
+/// are. Found once the file is open, after looking for a GPU.
+#[test]
+fn a_dimension_the_file_lacks_should_fail() {
+    let dir = common::scratch_dir("golden_render-missing_dimension");
+    let output = dir.join("out.png");
+    let fixture = common::fixture();
+    let argv = [
+        "render",
+        fixture.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "--color",
+        "dimension",
+        "--dimension",
+        "confidence",
+    ];
+    let error = copcat::render(&Cli::try_parse_from(argv).unwrap().render).unwrap_err();
+    if error.starts_with("couldn't find a GPU") {
+        common::skip_or_fail_without_gpu(&error);
+        return;
+    }
+    assert!(error.contains("confidence"), "{error}");
+    assert!(error.contains("intensity"), "{error}");
+    assert!(!output.exists());
+}
+
 /// The colour most pixels have.
 fn most_common(image: &Rgb) -> [u8; 3] {
     let mut counts = std::collections::HashMap::new();

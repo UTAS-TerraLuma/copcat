@@ -6,6 +6,7 @@
 //! them (the command line shares them) and re-exported here.
 
 use crate::classification::ClassMask;
+use crate::dimensions::ScalarDimension;
 pub(crate) use crate::lod::LodSettings;
 use crate::renderer::AdaptiveSize;
 pub(crate) use crate::renderer::EdlSettings;
@@ -37,6 +38,14 @@ pub(crate) struct ViewSettings {
     /// hidden. Kept while another colour mode draws every class. For this
     /// session only: not read from or saved to the settings files.
     pub(crate) shown_classes: ClassMask,
+    /// The dimension to colour by while colouring by dimension; `None`, or
+    /// one the clouds don't have, for intensity (see
+    /// [`crate::dimensions::effective`]). For this session only.
+    pub(crate) dimension: Option<ScalarDimension>,
+    /// The values at the ends of the dimension's colour ramp, as set by
+    /// hand; `None` to choose them from the values loaded. Reset when
+    /// another dimension is chosen. For this session only.
+    pub(crate) dimension_range: Option<[f64; 2]>,
     /// How the Difference colouring matches the clouds' points.
     pub(crate) difference: DifferenceSettings,
     pub(crate) edl_enabled: bool,
@@ -52,6 +61,8 @@ impl Default for ViewSettings {
             point_size: 2.0,
             color_mode: ColorMode::default(),
             shown_classes: ClassMask::ALL,
+            dimension: None,
+            dimension_range: None,
             difference: DifferenceSettings::default(),
             edl_enabled: true,
             edl: EdlSettings::default(),
@@ -68,6 +79,15 @@ impl ViewSettings {
             self.shown_classes
         } else {
             ClassMask::ALL
+        }
+    }
+
+    /// Colours by `dimension` from now on, choosing its range from its
+    /// values unless it's the one already chosen.
+    pub(crate) fn choose_dimension(&mut self, dimension: ScalarDimension) {
+        if self.dimension.as_ref() != Some(&dimension) {
+            self.dimension = Some(dimension);
+            self.dimension_range = None;
         }
     }
 
@@ -207,16 +227,20 @@ pub(crate) enum ColorMode {
     Rgb,
     /// By LAS classification.
     Classification,
+    /// By the value of a dimension, such as intensity or an extra bytes
+    /// dimension: [`ViewSettings::dimension`].
+    Dimension,
     /// By whether both clouds draw a point there, or only one does, when
     /// comparing two clouds. Height otherwise.
     Difference,
 }
 
 impl ColorMode {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Height,
         Self::Rgb,
         Self::Classification,
+        Self::Dimension,
         Self::Difference,
     ];
 
@@ -226,6 +250,7 @@ impl ColorMode {
             Self::Height => "Height",
             Self::Rgb => "RGB",
             Self::Classification => "Class",
+            Self::Dimension => "Dimension",
             Self::Difference => "Difference",
         }
     }
@@ -339,6 +364,20 @@ mod tests {
         assert_eq!(style.depth_tolerance, Some(0.5));
         difference.depth_enabled = false;
         assert_eq!(difference.style(1.0, colors).depth_tolerance, None);
+    }
+
+    #[test]
+    fn choosing_another_dimension_should_go_back_to_an_automatic_range() {
+        let mut view = ViewSettings::default();
+        view.choose_dimension(ScalarDimension::INTENSITY);
+        view.dimension_range = Some([0.0, 100.0]);
+        // Choosing it again keeps the range set by hand.
+        view.choose_dimension(ScalarDimension::INTENSITY);
+        assert_eq!(view.dimension_range, Some([0.0, 100.0]));
+        let confidence = ScalarDimension::Extra("Confidence".to_owned());
+        view.choose_dimension(confidence.clone());
+        assert_eq!(view.dimension, Some(confidence));
+        assert_eq!(view.dimension_range, None);
     }
 
     #[test]

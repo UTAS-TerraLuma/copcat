@@ -79,6 +79,7 @@ impl From<ColorModeName> for ColorMode {
             ColorModeName::Height => Self::Height,
             ColorModeName::Rgb => Self::Rgb,
             ColorModeName::Classification => Self::Classification,
+            ColorModeName::Dimension => Self::Dimension,
             ColorModeName::Difference => Self::Difference,
         }
     }
@@ -90,6 +91,7 @@ impl From<ColorMode> for ColorModeName {
             ColorMode::Height => Self::Height,
             ColorMode::Rgb => Self::Rgb,
             ColorMode::Classification => Self::Classification,
+            ColorMode::Dimension => Self::Dimension,
             ColorMode::Difference => Self::Difference,
         }
     }

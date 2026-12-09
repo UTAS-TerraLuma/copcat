@@ -37,6 +37,7 @@ use crate::camera::{OrbitCamera, Projection};
 use crate::classification::{self, ClassMask};
 use crate::cloud::{CloudSlot, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
+use crate::dimensions::{NodeScalar, ScalarDimension};
 use crate::heights::{HeightKind, PerHeight};
 use crate::loader::NodePoints;
 use crate::lod;
@@ -94,8 +95,12 @@ struct NodeUniforms {
     finest: [[f32; 4]; 2],
     /// Multiplies the node's RGB: see [`PointColor::Rgb`].
     color_scale: f32,
-    /// Rounds the size up to a multiple of 16 bytes, as WGSL does.
-    _padding: [f32; 3],
+    /// 1 to draw the node's points grey, as having no value of the
+    /// dimension coloured by; 0 otherwise.
+    no_value: f32,
+    /// The values of the dimension coloured by at the ends of the colour
+    /// ramp, less the node's [`NodeScalar::offset`].
+    scalar_range: [f32; 2],
 }
 
 impl NodeUniforms {
@@ -105,6 +110,7 @@ impl NodeUniforms {
         spacing: f32,
         finest: [f32; 8],
         color: PointColor,
+        scalar: ScalarUniforms,
     ) -> Self {
         let [a, b, c, d, e, f, g, h] = finest;
         Self {
@@ -112,7 +118,41 @@ impl NodeUniforms {
             spacing,
             finest: [[a, b, c, d], [e, f, g, h]],
             color_scale: color.scale(),
-            _padding: [0.0; 3],
+            no_value: if scalar.no_value { 1.0 } else { 0.0 },
+            scalar_range: scalar.range,
+        }
+    }
+}
+
+/// How a node shows the dimension coloured by: see [`NodeUniforms`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ScalarUniforms {
+    no_value: bool,
+    range: [f32; 2],
+}
+
+impl ScalarUniforms {
+    /// For `node`, drawn `color` with `dimension` coloured by, if any.
+    fn of(node: &NodeBuffer, color: PointColor, dimension: Option<&DimensionStyle>) -> Self {
+        match color {
+            PointColor::Dimension => match (node.scalar_of(dimension), dimension) {
+                (Some(scalar), Some(style)) => Self {
+                    no_value: false,
+                    // In f64, then each end relative to the node's own
+                    // offset, which keeps an f32's precision for big values.
+                    range: style.range.map(|end| (end - scalar.offset) as f32),
+                },
+                // Not decoded with this dimension yet.
+                _ => Self {
+                    no_value: true,
+                    range: [0.0, 1.0],
+                },
+            },
+            PointColor::Missing => Self {
+                no_value: true,
+                range: [0.0, 1.0],
+            },
+            _ => Self::default(),
         }
     }
 }
@@ -340,6 +380,12 @@ pub enum PointColor {
     Rgb { scale: f32 },
     /// A fixed colour per LAS class.
     Classification,
+    /// The value of [`PointStyle::dimension`], on the viridis ramp over its
+    /// range. A node not yet decoded with that dimension is drawn grey, like
+    /// [`Self::Missing`], until it is.
+    Dimension,
+    /// Grey: the cloud doesn't have the dimension the other is coloured by.
+    Missing,
 }
 
 impl PointColor {
@@ -354,7 +400,7 @@ impl PointColor {
     /// What the shader multiplies RGB by: 1 for the other colourings.
     fn scale(self) -> f32 {
         match self {
-            Self::Height | Self::Classification => 1.0,
+            Self::Height | Self::Classification | Self::Dimension | Self::Missing => 1.0,
             Self::Rgb { scale } => scale,
         }
     }
@@ -466,6 +512,17 @@ pub struct PointStyle {
     /// they leave no depth for eye-dome lighting or survey markers either.
     /// Clouds coloured otherwise draw every class.
     pub classes: ClassMask,
+    /// The dimension clouds coloured by [`PointColor::Dimension`] show, and
+    /// over what range.
+    pub dimension: Option<DimensionStyle>,
+}
+
+/// Colouring by a dimension: which, and the values at the ends of the
+/// colour ramp (values outside it are clamped to its ends).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DimensionStyle {
+    pub dimension: ScalarDimension,
+    pub range: [f64; 2],
 }
 
 /// An RGBA image read back from the GPU, rows top to bottom.
@@ -484,10 +541,12 @@ pub struct PointRenderer {
     height_pipeline: wgpu::RenderPipeline,
     rgb_pipeline: wgpu::RenderPipeline,
     class_pipeline: wgpu::RenderPipeline,
+    dimension_pipeline: wgpu::RenderPipeline,
     /// The same, drawing points at a separate height buffer instead of Z.
     height_lifted_pipeline: wgpu::RenderPipeline,
     rgb_lifted_pipeline: wgpu::RenderPipeline,
     class_lifted_pipeline: wgpu::RenderPipeline,
+    dimension_lifted_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     edl_pipeline: wgpu::RenderPipeline,
     marker_pipeline: wgpu::RenderPipeline,
@@ -613,10 +672,30 @@ struct NodeBuffer {
     classes: wgpu::Buffer,
     /// Heights to draw at instead of Z, from extra dimensions.
     heights: PerHeight<Option<wgpu::Buffer>>,
+    /// The values of the dimension being coloured by when the node was
+    /// loaded, if any.
+    scalar: Option<ScalarBuffer>,
     count: u32,
     /// [`measured_spacing`] of the node's points.
     measured_spacing: f32,
     last_drawn: u64,
+}
+
+/// A node's values of one dimension, on the GPU: see [`NodeScalar`].
+struct ScalarBuffer {
+    dimension: ScalarDimension,
+    offset: f64,
+    values: wgpu::Buffer,
+}
+
+impl NodeBuffer {
+    /// The node's values of `dimension`, if it was decoded with them.
+    fn scalar_of(&self, dimension: Option<&DimensionStyle>) -> Option<&ScalarBuffer> {
+        let dimension = &dimension?.dimension;
+        self.scalar
+            .as_ref()
+            .filter(|scalar| scalar.dimension == *dimension)
+    }
 }
 
 /// A viewport's per-node uniforms and the bind group that reads them.
@@ -735,6 +814,12 @@ impl PointRenderer {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &class_attributes,
         };
+        let scalar_attributes = wgpu::vertex_attr_array![1 => Float32];
+        let scalar_buffer = wgpu::VertexBufferLayout {
+            array_stride: size_of::<f32>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &scalar_attributes,
+        };
         let height_attributes = wgpu::vertex_attr_array![2 => Float32];
         let height_buffer = wgpu::VertexBufferLayout {
             array_stride: size_of::<f32>() as u64,
@@ -777,6 +862,11 @@ impl PointRenderer {
             "vs_class",
             &[Some(position_buffer.clone()), Some(class_buffer.clone())],
         );
+        let dimension_pipeline = point_pipeline(
+            "dimension_pipeline",
+            "vs_dimension",
+            &[Some(position_buffer.clone()), Some(scalar_buffer.clone())],
+        );
         // A slot with no buffer leaves the lifted height in slot 2 either way.
         let height_lifted_pipeline = point_pipeline(
             "height_lifted_pipeline",
@@ -800,8 +890,17 @@ impl PointRenderer {
             "class_lifted_pipeline",
             "vs_class_lifted",
             &[
-                Some(position_buffer),
+                Some(position_buffer.clone()),
                 Some(class_buffer),
+                Some(height_buffer.clone()),
+            ],
+        );
+        let dimension_lifted_pipeline = point_pipeline(
+            "dimension_lifted_pipeline",
+            "vs_dimension_lifted",
+            &[
+                Some(position_buffer),
+                Some(scalar_buffer),
                 Some(height_buffer),
             ],
         );
@@ -991,9 +1090,11 @@ impl PointRenderer {
             height_pipeline,
             rgb_pipeline,
             class_pipeline,
+            dimension_pipeline,
             height_lifted_pipeline,
             rgb_lifted_pipeline,
             class_lifted_pipeline,
+            dimension_lifted_pipeline,
             line_pipeline,
             edl_pipeline,
             marker_pipeline,
@@ -1091,8 +1192,16 @@ impl PointRenderer {
         self.octree_shapes[slot] = shape;
     }
 
-    pub fn has_node(&self, id: &NodeId) -> bool {
-        self.nodes.contains_key(id)
+    /// Whether node `id` is loaded with what's needed to draw it: the values
+    /// of `dimension`, if it's being coloured by one.
+    pub fn has_node_with(&self, id: &NodeId, dimension: Option<&ScalarDimension>) -> bool {
+        self.nodes.get(id).is_some_and(|node| match dimension {
+            None => true,
+            Some(dimension) => node
+                .scalar
+                .as_ref()
+                .is_some_and(|scalar| scalar.dimension == *dimension),
+        })
     }
 
     pub fn node_count(&self) -> usize {
@@ -1103,14 +1212,15 @@ impl PointRenderer {
         self.resident_points
     }
 
-    /// Uploads a node, replacing any previous copy. `colors`, if given, and
-    /// `classes` have one entry per position.
+    /// Uploads a node, replacing any previous copy. `colors` and `scalar`,
+    /// if given, and `classes` have one entry per position.
     pub fn insert_node(
         &mut self,
         id: NodeId,
         points: &NodePoints,
         colors: Option<&[[u16; 4]]>,
         classes: &[u32],
+        scalar: Option<&NodeScalar>,
     ) {
         let positions = &points.positions;
         let device = &self.device;
@@ -1129,6 +1239,11 @@ impl PointRenderer {
                 heights
                     .as_ref()
                     .map(|heights| upload("node_heights", bytemuck::cast_slice(heights)))
+            }),
+            scalar: scalar.map(|scalar| ScalarBuffer {
+                dimension: scalar.dimension.clone(),
+                offset: scalar.offset,
+                values: upload("node_scalar", bytemuck::cast_slice(&scalar.values)),
             }),
             count: positions.len() as u32,
             measured_spacing: measured_spacing(positions),
@@ -1378,7 +1493,10 @@ impl PointRenderer {
                 &mut encoder,
                 viewport,
                 points_target,
-                style.color,
+                PassColors {
+                    colors: style.color,
+                    dimension: style.dimension.as_ref(),
+                },
                 style.height,
                 &draws,
             );
@@ -1661,7 +1779,10 @@ impl PointRenderer {
                 encoder,
                 viewport,
                 points_target,
-                PerCloud::both(PointColor::Height),
+                PassColors {
+                    colors: PerCloud::both(PointColor::Height),
+                    dimension: None,
+                },
                 style.height,
                 &of_cloud,
             );
@@ -1706,7 +1827,7 @@ impl PointRenderer {
         encoder: &mut wgpu::CommandEncoder,
         viewport: &Viewport,
         target: PointTarget<'_>,
-        colors: PerCloud<PointColor>,
+        PassColors { colors, dimension }: PassColors<'_>,
         heights: PerCloud<HeightKind>,
         nodes: &[NodeDraw],
     ) {
@@ -1743,9 +1864,23 @@ impl PointRenderer {
             // this picks the same pipeline for each of a cloud's nodes.
             let color = colors[draw.id.cloud];
             let lifted = node.heights[heights[draw.id.cloud]].as_ref();
+            // Without values of the dimension, a node is drawn grey by the
+            // height pipelines (its uniforms say so; see `ScalarUniforms`).
+            let scalar = match color {
+                PointColor::Dimension => node.scalar_of(dimension),
+                _ => None,
+            };
             let pipeline = match (color, lifted.is_some()) {
-                (PointColor::Height, false) => &self.height_pipeline,
-                (PointColor::Height, true) => &self.height_lifted_pipeline,
+                (PointColor::Dimension, false) if scalar.is_some() => &self.dimension_pipeline,
+                (PointColor::Dimension, true) if scalar.is_some() => {
+                    &self.dimension_lifted_pipeline
+                }
+                (PointColor::Height | PointColor::Dimension | PointColor::Missing, false) => {
+                    &self.height_pipeline
+                }
+                (PointColor::Height | PointColor::Dimension | PointColor::Missing, true) => {
+                    &self.height_lifted_pipeline
+                }
                 (PointColor::Rgb { .. }, false) => &self.rgb_pipeline,
                 (PointColor::Rgb { .. }, true) => &self.rgb_lifted_pipeline,
                 (PointColor::Classification, false) => &self.class_pipeline,
@@ -1754,7 +1889,7 @@ impl PointRenderer {
             pass.set_pipeline(pipeline);
             pass.set_vertex_buffer(0, node.positions.slice(..));
             match color {
-                PointColor::Height => {}
+                PointColor::Height | PointColor::Missing => {}
                 PointColor::Rgb { .. } => {
                     // The RGB pipeline needs both buffers; a node without
                     // colour can't be drawn with it.
@@ -1763,6 +1898,11 @@ impl PointRenderer {
                 }
                 PointColor::Classification => {
                     pass.set_vertex_buffer(1, node.classes.slice(..));
+                }
+                PointColor::Dimension => {
+                    if let Some(scalar) = scalar {
+                        pass.set_vertex_buffer(1, scalar.values.slice(..));
+                    }
                 }
             }
             if let Some(heights) = lifted {
@@ -1805,12 +1945,14 @@ impl PointRenderer {
             .zip(&drawn)
             .zip(bytes.chunks_exact_mut(stride))
         {
+            let color = style.color[id.cloud];
             let uniforms = NodeUniforms::new(
                 &self.octree_shapes[id.cloud],
                 &node.key,
                 node.spacing,
                 finest[id.cloud][&node.key],
-                style.color[id.cloud],
+                color,
+                ScalarUniforms::of(&self.nodes[id], color, style.dimension.as_ref()),
             );
             slot[..size_of::<NodeUniforms>()].copy_from_slice(bytemuck::bytes_of(&uniforms));
         }
@@ -2061,6 +2203,14 @@ struct PointTarget<'a> {
     background: wgpu::Color,
 }
 
+/// How a point pass colours each cloud's points.
+#[derive(Clone, Copy)]
+struct PassColors<'a> {
+    colors: PerCloud<PointColor>,
+    /// The dimension clouds coloured by [`PointColor::Dimension`] show.
+    dimension: Option<&'a DimensionStyle>,
+}
+
 /// [`lod::finest_spacing`] for the drawn nodes of the cloud in `slot`.
 /// `drawn` has one entry per node in `ids`.
 fn finest_spacing_of(
@@ -2301,15 +2451,25 @@ mod tests {
         };
         let finest = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let color = PointColor::rgb(false);
-        let uniforms = NodeUniforms::new(&shape, &VoxelKey::ROOT, 8.0, finest, color);
+        let scalar = ScalarUniforms {
+            no_value: true,
+            range: [-2.0, 3.0],
+        };
+        let uniforms = NodeUniforms::new(&shape, &VoxelKey::ROOT, 8.0, finest, color, scalar);
         assert_eq!(
             uniforms.finest,
             [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
         );
         assert_eq!(uniforms.color_scale, 257.0);
+        assert_eq!(
+            (uniforms.no_value, uniforms.scalar_range),
+            (1.0, [-2.0, 3.0])
+        );
         // `Node` in points.wgsl: two vec4s' worth, two more of octants,
-        // then the colour scale padded to a whole vec4.
+        // then the colour scale, the no-value flag and the scalar range (at
+        // an 8-byte boundary, as WGSL puts a vec2) in a whole vec4.
         assert_eq!(size_of::<NodeUniforms>(), 64);
+        assert_eq!(std::mem::offset_of!(NodeUniforms, scalar_range), 56);
     }
 
     #[test]

@@ -236,7 +236,7 @@ fn wrong_types_should_warn_and_be_skipped() {
     assert!(messages.contains(&"display.fill should be a number, not \"lots\"".to_owned()));
     assert!(messages.contains(&"theme should be a string, not 3".to_owned()));
     assert!(messages.contains(
-        &"display.colorMode should be one of \"height\", \"rgb\", \"classification\", \"difference\", not \"rainbow\""
+        &"display.colorMode should be one of \"height\", \"rgb\", \"classification\", \"dimension\", \"difference\", not \"rainbow\""
             .to_owned()
     ));
     assert!(messages.contains(&"performance should be an object, not a list".to_owned()));

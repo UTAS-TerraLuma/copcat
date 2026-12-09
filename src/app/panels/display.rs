@@ -10,10 +10,12 @@ use crate::format::{file_name, format_count};
 use crate::lod::LodSettings;
 
 use super::widgets::{Fold, NumberField, choice_combo, legend_color, prop_control, prop_row};
+use crate::app::DimensionState;
 use crate::app::clouds::Clouds;
 use crate::app::commands::{Command, SettingsCommand};
 use crate::app::settings::{ColorMode, PointSizeMode, ViewSettings};
 use crate::cloud::PerCloud;
+use crate::dimensions::{ScalarDimension, ValueRange};
 
 /// What the Rendering controls need to know about the open clouds, if one
 /// is open.
@@ -30,10 +32,29 @@ pub(crate) struct CloudFacts {
     /// Whether both clouds are shown, so Colour by difference has
     /// something to compare.
     pub(crate) comparing: bool,
+    /// The dimensions either cloud can be coloured by, for Colour by
+    /// dimension's list.
+    pub(crate) dimensions: Vec<ScalarDimension>,
+    /// The dimension being coloured by, while colouring by one.
+    pub(crate) dimension: Option<DimensionFacts>,
+}
+
+/// What Colour by dimension shows about the dimension coloured by.
+#[derive(Clone)]
+pub(crate) struct DimensionFacts {
+    pub(crate) dimension: ScalarDimension,
+    /// The values at the ends of the colour ramp.
+    pub(crate) range: [f64; 2],
+    /// The range estimated from the values loaded so far, and their extent.
+    pub(crate) values: Option<ValueRange>,
+    /// Says which shown cloud doesn't have it, if one doesn't.
+    pub(crate) missing: Option<String>,
 }
 
 impl CloudFacts {
-    pub(crate) fn of(clouds: Clouds<'_>) -> Self {
+    /// What the controls need to know about `clouds`, coloured by
+    /// `dimension` if it's set.
+    pub(crate) fn of(clouds: Clouds<'_>, dimension: &DimensionState) -> Self {
         let mut facts = Self {
             has_rgb: false,
             classes_seen: [false; 256],
@@ -42,6 +63,23 @@ impl CloudFacts {
                 b: file_name(&b.info.source).to_owned(),
             }),
             comparing: clouds.comparing(),
+            dimensions: clouds.dimensions(),
+            dimension: dimension.style.as_ref().map(|style| DimensionFacts {
+                dimension: style.dimension.clone(),
+                range: style.range,
+                values: dimension.values,
+                missing: clouds
+                    .shown()
+                    .find(|session| !session.info.dimensions.contains(&style.dimension))
+                    .map(|session| {
+                        format!(
+                            "{} ({}) has no {}, so it's drawn grey.",
+                            session.slot.label(),
+                            file_name(&session.info.source),
+                            style.dimension.label(),
+                        )
+                    }),
+            }),
         };
         for session in clouds.all() {
             facts.has_rgb |= session.info.has_rgb;
@@ -64,6 +102,16 @@ const DIFFERENCE_HINT: &str = "Colours points by whether both clouds have them o
     does. It compares what's drawn on screen: a point counts as in both when the other cloud \
     draws a point within the tolerance in this view. So it depends on the view, the point \
     size and how much detail has loaded; it isn't a distance between the clouds in 3D.";
+
+/// What Colour by dimension does, for its tooltip.
+const DIMENSION_HINT: &str = "Colours points by the value of a dimension the file has, such as \
+    intensity or an extra bytes dimension, from dark blue (low) to yellow (high)";
+
+/// What the automatic range is, for its tooltip.
+const AUTOMATIC_RANGE_HINT: &str = "Colour from the 2nd to the 98th percentile of the values \
+    loaded so far, so a few extreme values don't take the colours from the rest (or over all \
+    of them, if there are only a few different values). Untick, or change Min or Max, to set \
+    the range yourself.";
 
 /// The Rendering controls: in the Rendering section for the open cloud,
 /// and in the settings window, where `cloud` may be `None`. Colour mode and
@@ -89,7 +137,9 @@ pub(crate) fn rendering_ui(
                         cloud.is_none_or(|cloud| cloud.comparing),
                         nothing_to_compare(cloud),
                     ),
-                    ColorMode::Height | ColorMode::Classification => (true, ""),
+                    ColorMode::Height | ColorMode::Classification | ColorMode::Dimension => {
+                        (true, "")
+                    }
                 };
                 let mut option = ui
                     .add_enabled(
@@ -97,8 +147,10 @@ pub(crate) fn rendering_ui(
                         egui::Button::selectable(settings.color_mode == mode, mode.label()),
                     )
                     .on_disabled_hover_text(why_not);
-                if mode == ColorMode::Difference {
-                    option = option.on_hover_text(DIFFERENCE_HINT);
+                match mode {
+                    ColorMode::Difference => option = option.on_hover_text(DIFFERENCE_HINT),
+                    ColorMode::Dimension => option = option.on_hover_text(DIMENSION_HINT),
+                    _ => {}
                 }
                 if option.clicked() {
                     commands.push(Command::SetColorMode(mode));
@@ -110,6 +162,12 @@ pub(crate) fn rendering_ui(
         && let Some(cloud) = cloud
     {
         class_list_ui(ui, &mut settings.shown_classes, &cloud.classes_seen);
+    }
+    if settings.color_mode == ColorMode::Dimension
+        && let Some(cloud) = cloud
+        && let Some(dimension) = &cloud.dimension
+    {
+        dimension_ui(ui, settings, &cloud.dimensions, dimension);
     }
     if settings.color_mode == ColorMode::Difference {
         difference_ui(ui, settings, cloud, difference_colors);
@@ -362,6 +420,71 @@ fn difference_ui(
         )
         .on_hover_text("How much nearer or further the other cloud's point may be, in metres");
     }
+}
+
+/// Colour by dimension's controls, under the Colour drop-down: which of
+/// `dimensions` to colour by, whether its range is automatic, the range's
+/// ends (showing the automatic range while it is; changing either sets it by
+/// hand), and which cloud is drawn grey for not having it.
+fn dimension_ui(
+    ui: &mut egui::Ui,
+    settings: &mut ViewSettings,
+    dimensions: &[ScalarDimension],
+    facts: &DimensionFacts,
+) {
+    prop_row(ui, "Dimension", |ui| {
+        choice_combo(ui, "dimension", facts.dimension.label(), |ui| {
+            for dimension in dimensions {
+                let selected = *dimension == facts.dimension;
+                if ui
+                    .add(egui::Button::selectable(selected, dimension.label()))
+                    .clicked()
+                {
+                    settings.choose_dimension(dimension.clone());
+                }
+            }
+        })
+    });
+    let mut automatic = settings.dimension_range.is_none();
+    let toggled = prop_control(ui, "dimension_automatic_range", |ui| {
+        ui.checkbox(&mut automatic, "Automatic range")
+            .on_hover_text(AUTOMATIC_RANGE_HINT)
+    })
+    .changed();
+    if toggled {
+        // Unticked: keep the range as it is, to change by hand.
+        settings.dimension_range = (!automatic).then_some(facts.range);
+    }
+    let [mut low, mut high] = facts.range;
+    // Dragging spans the values seen, and whatever was typed beyond them.
+    let [first, last] = facts.values.map_or(facts.range, |values| values.extent);
+    let span = (first.min(low).min(high), last.max(low).max(high));
+    let precision = range_precision(high - low);
+    let mut changed = false;
+    for (value, name) in [(&mut low, "Min"), (&mut high, "Max")] {
+        changed |= number_row(
+            ui,
+            NumberField::new(value, span.0..=span.1, name)
+                .step(precision * 10.0)
+                .precision(precision),
+        )
+        .changed();
+    }
+    if changed {
+        settings.dimension_range = Some([low, high]);
+    }
+    if let Some(missing) = &facts.missing {
+        prop_control(ui, "dimension_missing", |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(missing).weak()).wrap());
+        });
+    }
+}
+
+/// What a colour range `span` wide is shown and dragged to: the power of
+/// ten from a hundredth to a thousandth of it.
+fn range_precision(span: f64) -> f64 {
+    let span = span.abs().max(1e-9);
+    10_f64.powf(span.log10().floor() - 2.0)
 }
 
 /// A swatch and name for each kind of point Colour by difference shows.

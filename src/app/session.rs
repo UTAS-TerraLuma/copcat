@@ -7,6 +7,7 @@ use std::sync::mpsc::TryRecvError;
 use copc_streaming::VoxelKey;
 
 use crate::cloud::{CloudInfo, CloudSlot, NodeId};
+use crate::dimensions::{DimensionSamples, ScalarDimension};
 use crate::heights::{HeightKind, HeightSource};
 use crate::loader::{Event, Loader, OpenedCloud};
 use crate::lod::{self, LodSettings, Octree, Selection};
@@ -56,6 +57,11 @@ pub(crate) struct Session {
     pub(crate) rgb_is_16_bit: bool,
     /// Which LAS classes any loaded point has had, for the legend.
     pub(crate) classes_seen: [bool; 256],
+    /// The dimension decoded into each node, while colouring by one this
+    /// cloud has. Nodes loaded without it are loaded again.
+    pub(crate) dimension: Option<ScalarDimension>,
+    /// Its values in the nodes loaded so far, to choose its range from.
+    pub(crate) dimension_samples: DimensionSamples,
 }
 
 impl Session {
@@ -77,6 +83,8 @@ impl Session {
             last_error: None,
             rgb_is_16_bit: false,
             classes_seen: [false; 256],
+            dimension: None,
+            dimension_samples: DimensionSamples::default(),
         };
         session.show_height(shown);
         session.frame_on_root = !session.shown_is_z();
@@ -105,14 +113,28 @@ impl Session {
         }
     }
 
+    /// Decodes `dimension` into each node from now on (or none), loading
+    /// the nodes again that were loaded without it.
+    pub(crate) fn decode_dimension(&mut self, dimension: Option<&ScalarDimension>) {
+        if self.dimension.as_ref() == dimension {
+            return;
+        }
+        self.dimension = dimension.cloned();
+        self.loader.decode_dimension(self.dimension.clone());
+        self.dimension_samples.sample(dimension);
+        // So the next update sends a fresh list, with the nodes to load again.
+        self.requested.clear();
+    }
+
     /// The renderer's name for this cloud's node `key`.
     pub(crate) fn id(&self, key: VoxelKey) -> NodeId {
         NodeId::new(self.slot, key)
     }
 
-    /// Whether node `key` is on the GPU.
+    /// Whether node `key` is on the GPU, with the values of the dimension
+    /// being decoded, if any.
     pub(crate) fn is_loaded(&self, renderer: &PointRenderer, key: &VoxelKey) -> bool {
-        renderer.has_node(&self.id(*key))
+        renderer.has_node_with(&self.id(*key), self.dimension.as_ref())
     }
 
     /// The renderer's names for `keys`, nodes of this cloud.
@@ -133,7 +155,11 @@ impl Session {
                             let colors = node.colors.as_deref();
                             self.rgb_is_16_bit |= colors.is_some_and(uses_16_bit_color);
                             let id = self.id(key);
-                            renderer.insert_node(id, &node.points, colors, &node.classes);
+                            let scalar = node.scalar.as_ref();
+                            renderer.insert_node(id, &node.points, colors, &node.classes, scalar);
+                            if let Some(scalar) = scalar {
+                                self.dimension_samples.record(key, scalar);
+                            }
                             for &class in &node.classes {
                                 self.classes_seen[class as usize] = true;
                             }
@@ -230,12 +256,24 @@ impl Session {
             .map(|key| self.id(*key))
     }
 
-    /// The colouring to draw with: RGB only if the file has it, and height
-    /// for Difference, which colours both clouds together instead.
-    pub(crate) fn point_color(&self, mode: ColorMode) -> PointColor {
+    /// The colouring to draw with: RGB only if the file has it, `dimension`
+    /// (grey if the file doesn't have it, height if there's none), and
+    /// height for Difference, which colours both clouds together instead.
+    pub(crate) fn point_color(
+        &self,
+        mode: ColorMode,
+        dimension: Option<&ScalarDimension>,
+    ) -> PointColor {
         match mode {
             ColorMode::Rgb if self.info.has_rgb => PointColor::rgb(self.rgb_is_16_bit),
             ColorMode::Classification => PointColor::Classification,
+            ColorMode::Dimension => match dimension {
+                Some(dimension) if self.info.dimensions.contains(dimension) => {
+                    PointColor::Dimension
+                }
+                Some(_) => PointColor::Missing,
+                None => PointColor::Height,
+            },
             _ => PointColor::Height,
         }
     }

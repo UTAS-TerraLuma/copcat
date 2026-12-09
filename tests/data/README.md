@@ -44,6 +44,22 @@ they share is at the same coordinates, drawn from the same random numbers:
 `expected_b` in `tests/common/mod.rs` asserts these, and the `difference_*`
 goldens are renders of the two together.
 
+`fixture-dims.copc.laz` is the fixture's scene with values to colour by
+(`python generate_fixture.py dims`, which writes only this file): the same
+7,739 points, format and bounds, plus intensities and a float extra-bytes
+dimension, `Confidence` (PDAL's `extra_dims: "Confidence=float"`). The values
+come from their own random numbers, so the points are the fixture's exactly:
+
+- Intensity: open ground 600–2,400, brighter to the north; the building's roof
+  4,000 and walls 2,500; the hedge 1,200; trees 200–500. About 1% of points
+  are saturated at 65,535 (so 200–65,535 in all, mean 1,948), which the
+  automatic range should leave out.
+- Confidence: open ground 0.95 in the west falling to 0.35 in the east; the
+  building 0.9; the hedge 0.5; trees 0.1–0.3.
+
+`tests/golden_render.rs` (`top_intensity`, `default_confidence`) and
+`tests/ui_dimension.rs` use it, and the loader's unit tests read its root node.
+
 `stac/` holds hand-written STAC catalogs pointing at the fixture, served by
 the test server (`tests/common/server.rs`) for `tests/stac_client.rs` and
 `tests/ui_connectors.rs`:

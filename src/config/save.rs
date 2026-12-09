@@ -16,7 +16,7 @@ pub(crate) const USER_TEMPLATE: &str = r#"// Copcat user settings. Every key is 
 {
   // "theme": "graphite-dark",       // or "graphite-light"
   // "display": {
-  //   "colorMode": "rgb",            // "height", "rgb", "classification" or "difference"
+  //   "colorMode": "rgb",            // "height", "rgb", "classification", "dimension" or "difference"
   //   "pointSizeMode": "fixed",      // or "adaptive"; only this picks the mode
   //   "fill": 1.5,                   // adaptive: size per spacing, 0.5 to 4
   //   "minPointSize": 1.0,           // adaptive: smallest, 0.5 to 8

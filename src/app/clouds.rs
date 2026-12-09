@@ -9,6 +9,7 @@ use copc_streaming::VoxelKey;
 use glam::Vec3;
 
 use crate::cloud::{CloudSlot, NodeId, PerCloud};
+use crate::dimensions::{self, ScalarDimension, ValueRange};
 use crate::heights::HeightKind;
 use crate::lod::{self, LodSettings, Selection};
 use crate::renderer::{LineVertex, PointColor, PointRenderer};
@@ -110,9 +111,62 @@ impl<'a> Clouds<'a> {
         })
     }
 
-    /// Each cloud's colouring for `mode`: RGB only for a cloud that has it.
-    pub(crate) fn point_colors(&self, mode: ColorMode) -> PerCloud<PointColor> {
-        self.per_cloud(|session| session.point_color(mode))
+    /// Each cloud's colouring for `mode`: RGB only for a cloud that has it,
+    /// and `dimension` (when colouring by one) only for one that has it.
+    pub(crate) fn point_colors(
+        &self,
+        mode: ColorMode,
+        dimension: Option<&ScalarDimension>,
+    ) -> PerCloud<PointColor> {
+        let a = self.a.point_color(mode, dimension);
+        PerCloud {
+            a,
+            b: self.b.map_or(a, |b| b.point_color(mode, dimension)),
+        }
+    }
+
+    /// The dimensions any open cloud can be coloured by: A's, then those
+    /// only B has.
+    pub(crate) fn dimensions(&self) -> Vec<ScalarDimension> {
+        let mut dimensions = Vec::new();
+        for dimension in self.all().flat_map(|session| &session.info.dimensions) {
+            if !dimensions.contains(dimension) {
+                dimensions.push(dimension.clone());
+            }
+        }
+        dimensions
+    }
+
+    /// The dimension to colour by, if `settings` say to colour by one: the
+    /// one chosen, if a cloud has it, else intensity (see
+    /// [`dimensions::effective`]).
+    pub(crate) fn dimension(&self, settings: &ViewSettings) -> Option<ScalarDimension> {
+        if settings.color_mode != ColorMode::Dimension {
+            return None;
+        }
+        dimensions::effective(settings.dimension.as_ref(), &self.dimensions())
+    }
+
+    /// A range for `dimension` from the values loaded so far in the clouds
+    /// shown that have it (see [`dimensions::estimate_range`]).
+    pub(crate) fn dimension_range(&self, dimension: &ScalarDimension) -> Option<ValueRange> {
+        let values = self
+            .shown()
+            .filter(|session| session.dimension_samples.dimension() == Some(dimension))
+            .flat_map(|session| session.dimension_samples.values())
+            .collect();
+        dimensions::estimate_range(values)
+    }
+
+    /// Changes whenever [`Self::dimension_range`] might.
+    pub(crate) fn dimension_samples_version(&self) -> PerCloud<Option<u64>> {
+        PerCloud {
+            a: self.visible.a.then(|| self.a.dimension_samples.version()),
+            b: self
+                .b
+                .filter(|_| self.visible.b)
+                .map(|b| b.dimension_samples.version()),
+        }
     }
 
     /// The height each cloud is drawn at.
@@ -164,6 +218,15 @@ impl CloudsMut<'_> {
             a: self.a,
             b: self.b.as_deref(),
             visible: self.visible,
+        }
+    }
+
+    /// Decodes `dimension` into the nodes of each cloud that has it, and
+    /// nothing into the others' (they're drawn grey while colouring by it).
+    pub(crate) fn decode_dimension(&mut self, dimension: Option<&ScalarDimension>) {
+        for session in std::iter::once(&mut *self.a).chain(self.b.as_deref_mut()) {
+            let has = dimension.filter(|dimension| session.info.dimensions.contains(dimension));
+            session.decode_dimension(has);
         }
     }
 

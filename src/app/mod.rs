@@ -62,11 +62,12 @@ use crate::cache::{self, Caches};
 use crate::camera::OrbitCamera;
 use crate::cloud::{CloudSlot, LoadError, PerCloud};
 use crate::config::Locations;
+use crate::dimensions::{ScalarDimension, ValueRange};
 use crate::format::file_name;
 use crate::heights::{HeightKind, HeightSettings};
 use crate::loader::{Event, Loader};
 use crate::lod::{self, Octree};
-use crate::renderer::PointRenderer;
+use crate::renderer::{DimensionStyle, PointRenderer};
 use crate::subcloud::{self, Footprint, Subcloud};
 use crate::theme::Theme;
 
@@ -140,6 +141,20 @@ pub struct ViewerApp {
     view_size_px: [u32; 2],
     /// Survey points added from CSV files, kept when another cloud opens.
     survey: Survey,
+    /// The dimension being coloured by, if any, and its range.
+    dimension: DimensionState,
+}
+
+/// What colouring by a dimension needs, worked out once a frame.
+#[derive(Default)]
+pub(crate) struct DimensionState {
+    /// What the views draw: `None` unless colouring by a dimension.
+    pub(crate) style: Option<DimensionStyle>,
+    /// The range estimated from the values loaded, and their extent.
+    pub(crate) values: Option<ValueRange>,
+    /// What `values` was estimated from: the dimension, and the version of
+    /// each shown cloud's sample.
+    estimated_from: Option<(ScalarDimension, PerCloud<Option<u64>>)>,
 }
 
 /// What the main area shows. Switched from the command palette, by drawing a
@@ -279,6 +294,7 @@ impl ViewerApp {
             settings_window_open: false,
             view_size_px: [1, 1],
             survey: Survey::default(),
+            dimension: DimensionState::default(),
         };
         app.load_user_config(&cc.egui_ctx);
         if let Some(source) = initial_source.as_deref().and_then(open_ui::clean_source) {
@@ -360,6 +376,36 @@ impl ViewerApp {
             let (min, max) = clouds.bounds();
             self.renderer.set_z_range([min.z, max.z]);
         }
+        self.update_dimension();
+    }
+
+    /// Decodes the dimension being coloured by, if any, into the nodes of
+    /// the clouds that have it (and nothing into the others'), and works out
+    /// its range: as set, or from the values loaded so far.
+    fn update_dimension(&mut self) {
+        let wanted = self
+            .clouds()
+            .and_then(|clouds| clouds.dimension(&self.settings.view));
+        if let Some(mut clouds) = clouds_mut(&mut self.state, &mut self.compare, self.visible) {
+            clouds.decode_dimension(wanted.as_ref());
+        }
+        let (Some(dimension), Some(clouds)) = (wanted, self.clouds()) else {
+            self.dimension = DimensionState::default();
+            return;
+        };
+        let estimated_from = Some((dimension.clone(), clouds.dimension_samples_version()));
+        if self.dimension.estimated_from != estimated_from {
+            self.dimension.values = clouds.dimension_range(&dimension);
+            self.dimension.estimated_from = estimated_from;
+        }
+        let range = self
+            .settings
+            .view
+            .dimension_range
+            .or(self.dimension.values.map(|values| values.auto))
+            // Nothing loaded yet: every node is drawn grey until it is.
+            .unwrap_or([0.0, 1.0]);
+        self.dimension.style = Some(DimensionStyle { dimension, range });
     }
 
     fn poll_primary(&mut self) {
@@ -703,6 +749,7 @@ impl ViewerApp {
         };
         let visible = self.visible;
         let theme = &self.theme;
+        let dimension = &self.dimension;
         let settings = &mut self.settings;
         let commands = &mut self.pending;
         let keymap = &self.keymap;
@@ -731,7 +778,7 @@ impl ViewerApp {
                         }
                         let rendering = Fold::new("rendering", "Rendering").default_open(true);
                         folding_section(ui, theme, rendering, |ui| {
-                            let cloud = CloudFacts::of(clouds);
+                            let cloud = CloudFacts::of(clouds, dimension);
                             rendering_ui(
                                 ui,
                                 &mut settings.view,
@@ -909,6 +956,7 @@ impl eframe::App for ViewerApp {
                             image_aspect,
                             theme: &self.theme,
                             survey: &mut self.survey,
+                            dimension: self.dimension.style.as_ref(),
                         };
                         match (self.mode, &mut self.subcloud) {
                             (Mode::Subcloud, Some(subcloud_mode)) => {

@@ -27,7 +27,9 @@ impl ViewerApp {
         if !self.settings_window_open {
             return;
         }
-        let cloud = self.clouds().map(CloudFacts::of);
+        let cloud = self
+            .clouds()
+            .map(|clouds| CloudFacts::of(clouds, &self.dimension));
         let theme = &self.theme;
         let view = &mut self.settings.view;
         let commands = &mut self.pending;

@@ -103,6 +103,7 @@ impl Reader<'_> {
                     ("height", ColorModeName::Height),
                     ("rgb", ColorModeName::Rgb),
                     ("classification", ColorModeName::Classification),
+                    ("dimension", ColorModeName::Dimension),
                     ("difference", ColorModeName::Difference),
                 ],
             );

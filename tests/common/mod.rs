@@ -26,6 +26,12 @@ pub fn fixture_b() -> PathBuf {
     data_dir().join("fixture-b.copc.laz")
 }
 
+/// The fixture with intensities and a float extra-bytes dimension,
+/// Confidence. See `tests/data/README.md`.
+pub fn fixture_dims() -> PathBuf {
+    data_dir().join("fixture-dims.copc.laz")
+}
+
 /// What `tests/data/generate_fixture.py b` put in fixture B: the fixture
 /// without its smallest tree, plus a shed, with the same bounds.
 pub mod expected_b {

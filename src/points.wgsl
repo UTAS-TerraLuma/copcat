@@ -1,7 +1,9 @@
 // Draws each point as a screen-space quad (6 vertices, one instance per point),
 // trimmed to a circle in the fragment shader. The vertex entry point picks the
-// colour: `vs_height` (viridis ramp on Z), `vs_rgb` (the file's colours) or
-// `vs_class` (a colour per LAS class, dropping hidden classes). The `_lifted` variants draw each point
+// colour: `vs_height` (viridis ramp on Z, or grey for a node without values
+// of the dimension coloured by), `vs_rgb` (the file's colours), `vs_class`
+// (a colour per LAS class, dropping hidden classes) or `vs_dimension` (viridis
+// ramp on a value per point). The `_lifted` variants draw each point
 // at a height from a separate buffer (one read from an extra dimension)
 // instead of its Z.
 
@@ -48,7 +50,16 @@ struct Node {
     // Multiplies RGB after unpacking: 1 for 16-bit colour, 257 for files that
     // store 8-bit values in the 16-bit fields.
     color_scale: f32,
+    // Above 0: the node's points have no value of the dimension coloured by
+    // (yet), so `vs_height` draws them grey.
+    no_value: f32,
+    // The values at the ends of the ramp, less the node's offset (which
+    // its values had taken off too).
+    scalar_range: vec2<f32>,
 };
+
+// What points without a value are drawn in.
+const NO_VALUE_GREY = vec3<f32>(0.5, 0.5, 0.5);
 
 @group(1) @binding(0) var<uniform> node: Node;
 
@@ -86,6 +97,15 @@ fn vs_class(
 }
 
 @vertex
+fn vs_dimension(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) value: f32,
+) -> VertexOutput {
+    return dimension_vertex(vertex_index, position, position, value);
+}
+
+@vertex
 fn vs_height_lifted(
     @builtin(vertex_index) vertex_index: u32,
     @location(0) position: vec3<f32>,
@@ -114,11 +134,37 @@ fn vs_class_lifted(
     return class_vertex(vertex_index, vec3(position.xy, height), position, classification);
 }
 
+@vertex
+fn vs_dimension_lifted(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) value: f32,
+    @location(2) height: f32,
+) -> VertexOutput {
+    return dimension_vertex(vertex_index, vec3(position.xy, height), position, value);
+}
+
 // `position` is where the point is drawn; `in_octree` is where it is in the
 // octree (its file Z), which tells which octant of its node it's in.
 
 fn height_vertex(vertex_index: u32, position: vec3<f32>, in_octree: vec3<f32>) -> VertexOutput {
+    if node.no_value > 0.0 {
+        return point_vertex(vertex_index, position, in_octree, NO_VALUE_GREY);
+    }
     let t = clamp((position.z - u.z_min) / max(u.z_max - u.z_min, 1e-6), 0.0, 1.0);
+    return point_vertex(vertex_index, position, in_octree, viridis(t));
+}
+
+fn dimension_vertex(
+    vertex_index: u32,
+    position: vec3<f32>,
+    in_octree: vec3<f32>,
+    value: f32,
+) -> VertexOutput {
+    let range = node.scalar_range;
+    let span = range.y - range.x;
+    // A range given backwards runs the ramp backwards.
+    let t = clamp((value - range.x) / select(span, 1e-6, abs(span) < 1e-6), 0.0, 1.0);
     return point_vertex(vertex_index, position, in_octree, viridis(t));
 }
 

@@ -18,6 +18,7 @@ use copc_streaming::{
 use eframe::egui;
 
 use crate::cloud::{self, CloudInfo, LoadError, Location};
+use crate::dimensions::{DimensionReader, NodeScalar, ScalarDimension};
 use crate::heights::{ExtraDimension, HeightKind, HeightSettings, HeightSource, PerHeight};
 use crate::http_source::{HttpSource, MAX_PARALLEL_REQUESTS};
 use crate::lod::Octree;
@@ -42,6 +43,9 @@ pub struct NodeData {
     /// LAS classification, one per position. Widened to `u32` because GPU
     /// vertex strides must be a multiple of 4 bytes.
     pub classes: Vec<u32>,
+    /// The values of the dimension being coloured by, one per position, if
+    /// one was asked for ([`Loader::decode_dimension`]) and the file has it.
+    pub scalar: Option<NodeScalar>,
 }
 
 /// A node's positions, and the heights it stores outside Z.
@@ -94,6 +98,9 @@ enum Request {
     Evicted(VoxelKey),
     /// These nodes failed; fetch them again if they're wanted.
     Retry(Vec<VoxelKey>),
+    /// Decode this dimension from now on (or none), so fetch every node
+    /// again when it's wanted.
+    Dimension(Option<ScalarDimension>),
 }
 
 /// Handle to the loader thread. Dropping it stops the thread once its
@@ -167,6 +174,13 @@ impl Loader {
     /// they're wanted. Send before the [`Loader::want`] that asks for them.
     pub fn retry(&self, keys: Vec<VoxelKey>) {
         let _ = self.requests.send(Request::Retry(keys));
+    }
+
+    /// Decodes `dimension`'s values into each node from now on, or none.
+    /// Nodes already sent may be fetched again, to decode them with it: send
+    /// before the [`Loader::want`] that asks for them.
+    pub fn decode_dimension(&self, dimension: Option<ScalarDimension>) {
+        let _ = self.requests.send(Request::Dimension(dimension));
     }
 
     pub fn try_recv(&self) -> Result<Event, TryRecvError> {
@@ -278,18 +292,28 @@ fn serve<S: ByteSource>(
     }
 
     let mut queue = FetchQueue::default();
+    // The dimension to decode into each node, if any.
+    let mut scalar: Option<DimensionReader> = None;
+    let apply = |request: Request, queue: &mut FetchQueue, scalar: &mut Option<_>| {
+        if let Request::Dimension(wanted) = &request {
+            *scalar = wanted
+                .clone()
+                .and_then(|wanted| DimensionReader::new(wanted, &dimensions));
+        }
+        queue.apply(request);
+    };
     loop {
         // Sleep until there's work, then catch up on every request since, so
         // the queue reflects where the camera is now.
         if queue.is_empty() {
             match requests.recv() {
-                Ok(request) => queue.apply(request),
+                Ok(request) => apply(request, &mut queue, &mut scalar),
                 Err(_) => return Ok(()),
             }
         }
         loop {
             match requests.try_recv() {
-                Ok(request) => queue.apply(request),
+                Ok(request) => apply(request, &mut queue, &mut scalar),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
@@ -302,7 +326,12 @@ fn serve<S: ByteSource>(
         if !events.send(Event::Fetching(batch.clone())) {
             return Ok(());
         }
-        let results = fetch_nodes(&reader, &batch, origin, &extra_heights);
+        let decoding = Decoding {
+            origin,
+            extra_heights: &extra_heights,
+            scalar: scalar.as_ref(),
+        };
+        let results = fetch_nodes(&reader, &batch, &decoding);
         for (key, result) in batch.into_iter().zip(results) {
             if !events.send(Event::Node { key, result }) {
                 return Ok(());
@@ -338,6 +367,8 @@ impl FetchQueue {
                     self.delivered.remove(&key);
                 }
             }
+            // Every node is decoded again with the new dimension.
+            Request::Dimension(_) => self.delivered.clear(),
         }
     }
 
@@ -353,13 +384,23 @@ impl FetchQueue {
     }
 }
 
+/// What to decode from each node, besides positions, colours and classes.
+#[derive(Clone, Copy)]
+struct Decoding<'a> {
+    /// Positions (and heights) are relative to this.
+    origin: [f64; 3],
+    /// The heights read from extra dimensions.
+    extra_heights: &'a PerHeight<Option<ExtraDimension>>,
+    /// The dimension being coloured by, if any.
+    scalar: Option<&'a DimensionReader>,
+}
+
 /// Downloads `keys` in one batched read, then decodes them in parallel.
 /// Returns one result per key, in the same order.
 fn fetch_nodes<S: ByteSource>(
     reader: &CopcStreamingReader<S>,
     keys: &[VoxelKey],
-    origin: [f64; 3],
-    extra_heights: &PerHeight<Option<ExtraDimension>>,
+    decoding: &Decoding<'_>,
 ) -> Vec<NodeResult> {
     let (entries, compressed) = match download(reader, keys) {
         Ok(downloaded) => downloaded,
@@ -375,9 +416,7 @@ fn fetch_nodes<S: ByteSource>(
         let workers: Vec<_> = compressed
             .iter()
             .zip(&entries)
-            .map(|(bytes, entry)| {
-                scope.spawn(move || decode_node(bytes, entry, header, origin, extra_heights))
-            })
+            .map(|(bytes, entry)| scope.spawn(move || decode_node(bytes, entry, header, decoding)))
             .collect();
         workers
             .into_iter()
@@ -416,9 +455,13 @@ fn decode_node(
     compressed: &[u8],
     entry: &HierarchyEntry,
     header: &CopcHeader,
-    origin: [f64; 3],
-    extra_heights: &PerHeight<Option<ExtraDimension>>,
+    decoding: &Decoding<'_>,
 ) -> Result<NodeData, CopcError> {
+    let Decoding {
+        origin,
+        extra_heights,
+        scalar,
+    } = *decoding;
     // Only the layers we draw: skipping the others saves most of the decode time.
     let format = header.las_header().point_format();
     let mut fields = Fields::Z | Fields::CLASSIFICATION;
@@ -427,6 +470,9 @@ fn decode_node(
     }
     if extra_heights.0.iter().any(Option::is_some) {
         fields |= Fields::EXTRA_BYTES;
+    }
+    if let Some(scalar) = scalar {
+        fields |= scalar.fields();
     }
     let chunk = Chunk::decompress(
         compressed,
@@ -467,6 +513,7 @@ fn decode_node(
         .ok_or(CopcError::PartialDecode(chunk.fields))?
         .map(u32::from)
         .collect();
+    let scalar = scalar.and_then(|scalar| scalar.read(&chunk, extra_start));
     Ok(NodeData {
         points: NodePoints {
             positions,
@@ -474,6 +521,7 @@ fn decode_node(
         },
         colors,
         classes,
+        scalar,
     })
 }
 
@@ -633,6 +681,60 @@ mod tests {
                 "{a:?} vs {b:?}"
             );
         }
+    }
+
+    /// The next node `loader` delivers.
+    fn next_node(loader: &Loader) -> NodeData {
+        loop {
+            match loader.events.recv_timeout(Duration::from_secs(120)) {
+                Ok(Event::Node { result, .. }) => return result.unwrap(),
+                Ok(Event::Failed(error)) => panic!("{error}"),
+                Ok(_) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn loader_should_decode_the_dimension_asked_for_and_refetch_when_it_changes() {
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/fixture-dims.copc.laz"
+        );
+        let loader = Loader::spawn(
+            source.to_owned(),
+            HeightSettings::default(),
+            egui::Context::default(),
+        );
+        let confidence = ScalarDimension::Extra("Confidence".to_owned());
+        loader.decode_dimension(Some(confidence.clone()));
+        let (opened, root) = open_with_root(&loader);
+        assert!(opened.info.dimensions.contains(&confidence));
+        let scalar = root.scalar.expect("Confidence decoded");
+        assert_eq!(scalar.dimension, confidence);
+        assert_eq!(scalar.values.len(), root.points.positions.len());
+        let values: Vec<f64> = (0..scalar.values.len()).map(|i| scalar.value(i)).collect();
+        // The generator's confidences run from 0.1 (trees) to 0.95.
+        assert!(
+            values.iter().all(|v| (0.09..0.96).contains(v)),
+            "{values:?}"
+        );
+
+        // Another dimension: the root again, with intensities this time.
+        loader.decode_dimension(Some(ScalarDimension::INTENSITY));
+        loader.want(vec![VoxelKey::ROOT]);
+        let root = next_node(&loader);
+        let scalar = root.scalar.expect("intensity decoded");
+        assert_eq!(scalar.dimension, ScalarDimension::INTENSITY);
+        let max = (0..scalar.values.len())
+            .map(|i| scalar.value(i))
+            .fold(0.0, f64::max);
+        assert!((200.0..=65_535.0).contains(&max), "{max}");
+
+        // None: no values.
+        loader.decode_dimension(None);
+        loader.want(vec![VoxelKey::ROOT]);
+        assert!(next_node(&loader).scalar.is_none());
     }
 
     /// Hits the network, so it only runs with `cargo test -- --ignored`.

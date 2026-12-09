@@ -15,13 +15,14 @@ use crate::camera::{OrbitCamera, Projection, ViewPreset};
 use crate::classification::ClassMask;
 use crate::cloud::{CloudInfo, CloudSlot, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
-use crate::format::format_count;
+use crate::dimensions::{self, DimensionSamples, ScalarDimension};
+use crate::format::{file_name, format_count};
 use crate::heights::{HeightKind, HeightSettings, HeightSource, SourceSetting};
 use crate::loader::{Event, Loader, OpenedCloud};
 use crate::lod::{self, LodSettings, Octree};
 use crate::renderer::{
-    AdaptiveSize, DEFAULT_FILL, DEFAULT_MAX_POINT_PX, DEFAULT_MIN_POINT_PX, EdlSettings, Image,
-    PointColor, PointRenderer, PointStyle, uses_16_bit_color,
+    AdaptiveSize, DEFAULT_FILL, DEFAULT_MAX_POINT_PX, DEFAULT_MIN_POINT_PX, DimensionStyle,
+    EdlSettings, Image, PointColor, PointRenderer, PointStyle, uses_16_bit_color,
 };
 use crate::theme::Theme;
 
@@ -92,11 +93,25 @@ pub struct CameraArgs {
 #[command(next_help_heading = "Style")]
 pub struct StyleArgs {
     /// Colour by the file's RGB (if it has any, else height), by height, by
-    /// LAS classification, or, with --compare, by where the two clouds
-    /// differ on screen: grey where both draw a point, orange where only
-    /// the first does and blue where only the second does.
+    /// LAS classification, by a dimension (see --dimension), or, with
+    /// --compare, by where the two clouds differ on screen: grey where both
+    /// draw a point, orange where only the first does and blue where only
+    /// the second does.
     #[arg(long, value_enum, default_value_t = ColorArg::Rgb)]
     pub color: ColorArg,
+    /// With --color dimension: the dimension to colour by: intensity,
+    /// return-number, number-of-returns, scan-angle, user-data,
+    /// point-source-id, gps-time, nir (format 8), or the name of an extra
+    /// bytes dimension the file has, such as Confidence. Defaults to
+    /// intensity. A cloud without it is drawn grey.
+    #[arg(long, value_name = "NAME")]
+    pub dimension: Option<String>,
+    /// With --color dimension: the values at the ends of the colour ramp,
+    /// dark blue to yellow, such as `--dimension-range 0,4000`. Defaults to
+    /// the 2nd to 98th percentile of the values loaded (or all of them, if
+    /// there are only a few different values).
+    #[arg(long, value_name = "MIN,MAX", value_parser = parse_range, allow_hyphen_values = true)]
+    pub dimension_range: Option<[f64; 2]>,
     /// With --color difference: how far apart on screen, in pixels, the two
     /// clouds' points may be and still count as both.
     #[arg(long, value_name = "PIXELS", default_value_t = 2.0)]
@@ -176,6 +191,7 @@ pub enum ColorArg {
     Rgb,
     Height,
     Classification,
+    Dimension,
     Difference,
 }
 
@@ -295,23 +311,27 @@ impl StyleArgs {
         })
     }
 
-    /// How to colour a cloud with or without RGB (in 16 bits or 8).
-    fn point_color(&self, has_rgb: bool, rgb_is_16_bit: bool) -> PointColor {
+    /// How to colour a cloud with or without RGB (in 16 bits or 8), and
+    /// with or without the dimension coloured by.
+    fn point_color(&self, has_rgb: bool, rgb_is_16_bit: bool, has_dimension: bool) -> PointColor {
         match self.color {
             ColorArg::Rgb if has_rgb => PointColor::rgb(rgb_is_16_bit),
             ColorArg::Classification => PointColor::Classification,
+            ColorArg::Dimension if has_dimension => PointColor::Dimension,
+            ColorArg::Dimension => PointColor::Missing,
             _ => PointColor::Height,
         }
     }
 
-    /// The point style for clouds coloured `color`, drawn at `height`.
-    /// `comparing` says whether there are two clouds to colour by
-    /// difference.
+    /// The point style for clouds coloured `color`, drawn at `height`, by
+    /// `dimension` if given. `comparing` says whether there are two clouds
+    /// to colour by difference.
     fn point_style(
         &self,
         color: PerCloud<PointColor>,
         height: PerCloud<HeightKind>,
         comparing: bool,
+        dimension: Option<DimensionStyle>,
     ) -> PointStyle {
         // The same as the viewer's default theme, so a copied command
         // renders what was on screen.
@@ -335,6 +355,7 @@ impl StyleArgs {
                 }
             }),
             classes: self.classes(),
+            dimension,
         }
     }
 
@@ -407,6 +428,15 @@ impl RenderArgs {
             let classes: Vec<String> = style.hide_class.iter().map(u8::to_string).collect();
             parts.push(format!("--hide-class {}", classes.join(",")));
         }
+        if style.color == ColorArg::Dimension {
+            if let Some(dimension) = &style.dimension {
+                parts.push(format!("--dimension {}", quote(dimension)));
+            }
+            if let Some([min, max]) = style.dimension_range {
+                // `=` so a negative minimum isn't read as a flag.
+                parts.push(format!("--dimension-range={min},{max}"));
+            }
+        }
         let mode = style.size_mode();
         parts.push(format!("--point-size-mode {}", value_name(mode)));
         match mode {
@@ -442,6 +472,22 @@ fn value_name(value: impl ValueEnum) -> String {
         .expect("no variants are skipped")
         .get_name()
         .to_owned()
+}
+
+/// Two numbers, `MIN,MAX`.
+fn parse_range(text: &str) -> Result<[f64; 2], String> {
+    let expected = "expected two numbers like 0,4000";
+    let values: Vec<f64> = text
+        .split(',')
+        .map(|part| part.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("{e}: {expected}"))?;
+    let range: [f64; 2] = values.try_into().map_err(|_| expected.to_owned())?;
+    if range.iter().all(|value| value.is_finite()) && range[0] != range[1] {
+        Ok(range)
+    } else {
+        Err(format!("{expected}, different and finite"))
+    }
 }
 
 fn parse_xyz(text: &str) -> Result<[f64; 3], String> {
@@ -504,6 +550,13 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
         }
         None => None,
     };
+    let dimension = match args.style.color {
+        ColorArg::Dimension => {
+            let clouds: Vec<&mut CloudLoader> = std::iter::once(&mut a).chain(b.as_mut()).collect();
+            Some(decode_dimension(args.style.dimension.as_deref(), clouds)?)
+        }
+        _ => None,
+    };
     a.show(height, &mut renderer)?;
     if let Some(b) = &mut b {
         // As the viewer does: B at A's height if it has it.
@@ -550,6 +603,26 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
         .map(|(_, max)| max.z)
         .fold(f32::NEG_INFINITY, f32::max);
     renderer.set_z_range([z_min, z_max]);
+    let dimension = dimension.map(|dimension| {
+        let range = args.style.dimension_range.unwrap_or_else(|| {
+            let values = std::iter::once(&a)
+                .chain(b.as_ref())
+                .flat_map(|cloud| cloud.samples.values())
+                .collect();
+            dimensions::estimate_range(values).map_or([0.0, 1.0], |values| values.auto)
+        });
+        // To a thousandth of the range: the values are f32s, so more digits
+        // would be noise.
+        let span = (range[1] - range[0]).abs().max(1e-9);
+        let decimals = (3 - span.log10().floor() as i32).max(0) as usize;
+        eprintln!(
+            "Colouring by {} from {:.decimals$} to {:.decimals$}",
+            dimension.label(),
+            range[0],
+            range[1]
+        );
+        DimensionStyle { dimension, range }
+    });
 
     let a_color = a.point_color(&args.style);
     let style = args.style.point_style(
@@ -562,6 +635,7 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
             b: b.as_ref().map_or(a.height, |b| b.height),
         },
         b.is_some(),
+        dimension,
     );
     // Everything's loaded, so the loader threads can stop.
     drop((a, b));
@@ -578,6 +652,39 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Finds the dimension `name` (intensity if `None`) in `clouds`, and asks
+/// those that have it to decode it, warning about those that don't (they're
+/// drawn grey). Errors if none has it.
+fn decode_dimension(
+    name: Option<&str>,
+    clouds: Vec<&mut CloudLoader>,
+) -> Result<ScalarDimension, String> {
+    let mut available: Vec<ScalarDimension> = Vec::new();
+    for dimension in clouds.iter().flat_map(|cloud| &cloud.info.dimensions) {
+        if !available.contains(dimension) {
+            available.push(dimension.clone());
+        }
+    }
+    let dimension = match name {
+        Some(name) => dimensions::find(name, &available)?,
+        None => dimensions::effective(None, &available)
+            .ok_or("the file has no dimensions to colour by")?,
+    };
+    for cloud in clouds {
+        if cloud.info.dimensions.contains(&dimension) {
+            cloud.loader.decode_dimension(Some(dimension.clone()));
+            cloud.samples.sample(Some(&dimension));
+        } else {
+            eprintln!(
+                "copcat: {} has no {}, so it's drawn grey",
+                file_name(&cloud.info.source),
+                dimension.label()
+            );
+        }
+    }
+    Ok(dimension)
+}
+
 /// One cloud for `render`: its loader, and the nodes it has put on the GPU,
 /// waiting for each batch.
 struct CloudLoader {
@@ -591,6 +698,8 @@ struct CloudLoader {
     done: HashSet<VoxelKey>,
     failed: usize,
     rgb_is_16_bit: bool,
+    /// Values of the dimension coloured by, if it has it.
+    samples: DimensionSamples,
 }
 
 impl CloudLoader {
@@ -612,6 +721,7 @@ impl CloudLoader {
             done: HashSet::new(),
             failed: 0,
             rgb_is_16_bit: false,
+            samples: DimensionSamples::default(),
         })
     }
 
@@ -661,7 +771,9 @@ impl CloudLoader {
 
     /// How `style` colours this cloud.
     fn point_color(&self, style: &StyleArgs) -> PointColor {
-        style.point_color(self.info.has_rgb, self.rgb_is_16_bit)
+        // Sampled only if it has the dimension coloured by.
+        let has_dimension = self.samples.dimension().is_some();
+        style.point_color(self.info.has_rgb, self.rgb_is_16_bit, has_dimension)
     }
 
     /// Loads `keys` and waits until each has loaded or failed.
@@ -678,7 +790,11 @@ impl CloudLoader {
                             let colors = node.colors.as_deref();
                             self.rgb_is_16_bit |= colors.is_some_and(uses_16_bit_color);
                             let id = NodeId::new(self.slot, key);
-                            renderer.insert_node(id, &node.points, colors, &node.classes);
+                            let scalar = node.scalar.as_ref();
+                            renderer.insert_node(id, &node.points, colors, &node.classes, scalar);
+                            if let Some(scalar) = scalar {
+                                self.samples.record(key, scalar);
+                            }
                             self.octree.record_node_heights(key, &node.points);
                         }
                         Err(error) => {
@@ -778,6 +894,8 @@ mod tests {
             },
             style: StyleArgs {
                 color: ColorArg::Difference,
+                dimension: Some("Confidence".to_owned()),
+                dimension_range: Some([-0.5, 1.0]),
                 difference_tolerance: 3.5,
                 difference_depth: Some(0.25),
                 hide_class: vec![7, 18],
@@ -900,7 +1018,7 @@ mod tests {
         let style = parse(&["--color", "difference", "--difference-tolerance", "3"]);
         let colors = PerCloud::both(PointColor::Height);
         let heights = PerCloud::both(HeightKind::Elevation);
-        let comparing = style.point_style(colors, heights, true).difference;
+        let comparing = style.point_style(colors, heights, true, None).difference;
         assert_eq!(
             comparing.map(|difference| difference.tolerance_px),
             Some(3.0)
@@ -909,9 +1027,15 @@ mod tests {
             comparing.and_then(|difference| difference.depth_tolerance),
             None
         );
-        assert_eq!(style.point_style(colors, heights, false).difference, None);
+        assert_eq!(
+            style.point_style(colors, heights, false, None).difference,
+            None
+        );
         let height = parse(&["--color", "height"]);
-        assert_eq!(height.point_style(colors, heights, true).difference, None);
+        assert_eq!(
+            height.point_style(colors, heights, true, None).difference,
+            None
+        );
     }
 
     #[test]
@@ -928,12 +1052,12 @@ mod tests {
         ]);
         assert_eq!(class.hide_class, [2, 7, 18]);
         assert_eq!(
-            class.point_style(colors, heights, false).classes,
+            class.point_style(colors, heights, false, None).classes,
             ClassMask::hiding([2, 7, 18])
         );
         let rgb = parse(&["--color", "rgb", "--hide-class", "2"]);
         assert_eq!(
-            rgb.point_style(colors, heights, false).classes,
+            rgb.point_style(colors, heights, false, None).classes,
             ClassMask::ALL
         );
     }
@@ -960,6 +1084,64 @@ mod tests {
         assert_eq!(parsed.style.hide_class, [2, 18]);
         args.style.color = ColorArg::Height;
         assert!(!args.command_line().contains("--hide-class"));
+    }
+
+    #[test]
+    fn command_line_should_round_trip_the_dimension_and_its_range() {
+        let argv = [
+            "copcat",
+            "in.copc.laz",
+            "-o",
+            "out.png",
+            "--color",
+            "dimension",
+        ];
+        let mut args = Cli::try_parse_from(argv).unwrap().render;
+        assert!(!args.command_line().contains("--dimension"));
+        args.style.dimension = Some("Point confidence".to_owned());
+        args.style.dimension_range = Some([-0.25, 1.5]);
+        let line = args.command_line();
+        assert!(
+            line.contains("--color dimension --dimension \"Point confidence\"")
+                && line.contains("--dimension-range=-0.25,1.5"),
+            "{line}"
+        );
+        // A shell would strip the quotes; split on them the same way.
+        let words = line
+            .split('"')
+            .enumerate()
+            .flat_map(|(i, part)| {
+                if i % 2 == 1 {
+                    vec![part.to_owned()]
+                } else {
+                    part.split_whitespace().map(str::to_owned).collect()
+                }
+            })
+            .skip(1);
+        let parsed = Cli::try_parse_from(words).unwrap().render;
+        assert_eq!(parsed.style.color, ColorArg::Dimension);
+        assert_eq!(parsed.style.dimension.as_deref(), Some("Point confidence"));
+        assert_eq!(parsed.style.dimension_range, Some([-0.25, 1.5]));
+        args.style.color = ColorArg::Height;
+        assert!(!args.command_line().contains("--dimension"));
+    }
+
+    #[test]
+    fn dimension_range_should_need_two_different_numbers() {
+        assert_eq!(parse_range("0,4000"), Ok([0.0, 4000.0]));
+        assert_eq!(parse_range("-1.5, 2"), Ok([-1.5, 2.0]));
+        for bad in ["1", "1,2,3", "a,b", "3,3", "0,inf"] {
+            assert!(parse_range(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn point_color_should_grey_a_cloud_without_the_dimension() {
+        let style = parse(&["--color", "dimension"]);
+        assert_eq!(style.point_color(true, false, true), PointColor::Dimension);
+        assert_eq!(style.point_color(true, false, false), PointColor::Missing);
+        let rgb = parse(&["--color", "rgb", "--dimension", "intensity"]);
+        assert_eq!(rgb.point_color(false, false, true), PointColor::Height);
     }
 
     #[test]

@@ -98,6 +98,7 @@ bound in `keybindings`.
 | Colour by height | | `display.color_height` | yes |
 | Colour by RGB | | `display.color_rgb` | yes |
 | Colour by classification | | `display.color_class` | yes |
+| Colour by dimension (intensity, …) | | `display.color_dimension` | yes |
 | Colour by difference between the clouds | | `display.color_difference` | yes |
 
 ### Export

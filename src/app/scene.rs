@@ -10,7 +10,9 @@ use crate::difference::DifferenceStyle;
 use crate::gizmo;
 use crate::heights::HeightKind;
 use crate::lod;
-use crate::renderer::{AdaptiveSize, EdlSettings, PointColor, PointRenderer, PointStyle, Viewport};
+use crate::renderer::{
+    AdaptiveSize, DimensionStyle, EdlSettings, PointColor, PointRenderer, PointStyle, Viewport,
+};
 use crate::subcloud::{Footprint, Subcloud};
 use crate::theme::Theme;
 
@@ -54,13 +56,17 @@ pub(crate) struct Scene<'a> {
     /// The survey points drawn over the view, whose selection a click
     /// changes.
     pub(crate) survey: &'a mut Survey,
+    /// The dimension being coloured by and its range, if any.
+    pub(crate) dimension: Option<&'a DimensionStyle>,
 }
 
-/// Point style from the settings. Sizes are set in logical pixels, so
-/// they're scaled to physical pixels like the render target.
+/// Point style from the settings, colouring by `dimension` if given. Sizes
+/// are set in logical pixels, so they're scaled to physical pixels like the
+/// render target.
 pub(crate) fn point_style(
     settings: &ViewSettings,
     clouds: Clouds<'_>,
+    dimension: Option<&DimensionStyle>,
     pixels_per_point: f32,
     clip: Option<Footprint>,
     theme: &Theme,
@@ -74,7 +80,7 @@ pub(crate) fn point_style(
             max_px: adaptive.max_px * pixels_per_point,
             target_spacing_px: settings.lod_for_view(pixels_per_point).target_spacing_px,
         }),
-        color: clouds.point_colors(settings.color_mode),
+        color: clouds.point_colors(settings.color_mode, dimension.map(|style| &style.dimension)),
         height: clouds.heights(),
         edl: settings.edl_enabled.then_some(EdlSettings {
             radius_px: settings.edl.radius_px * pixels_per_point,
@@ -84,22 +90,36 @@ pub(crate) fn point_style(
         background: theme.viewport_background(),
         difference: clouds.difference(settings, pixels_per_point, theme),
         classes: settings.class_filter(),
+        dimension: dimension.cloned(),
     }
 }
 
+/// How the subcloud map colours its points: as the 3D view does.
+pub(crate) struct MapColors {
+    pub(crate) color: PerCloud<PointColor>,
+    pub(crate) height: PerCloud<HeightKind>,
+    pub(crate) difference: Option<DifferenceStyle>,
+    pub(crate) classes: ClassMask,
+    pub(crate) dimension: Option<DimensionStyle>,
+}
+
 /// Point style for the subcloud map: its own size and shading from `map`,
-/// whatever the 3D view's are, coloured like the 3D view (`color`, or
-/// `difference` if set, drawing the same `classes`). Nothing is clipped: the
-/// map shows the whole cloud around the subcloud.
+/// whatever the 3D view's are, coloured like the 3D view (`colors`: by
+/// `color`, or `difference` if set, drawing the same `classes`). Nothing is
+/// clipped: the map shows the whole cloud around the subcloud.
 pub(crate) fn map_point_style(
     map: &MapStyleSettings,
-    color: PerCloud<PointColor>,
-    height: PerCloud<HeightKind>,
-    difference: Option<DifferenceStyle>,
-    classes: ClassMask,
+    colors: MapColors,
     pixels_per_point: f32,
     theme: &Theme,
 ) -> PointStyle {
+    let MapColors {
+        color,
+        height,
+        difference,
+        classes,
+        dimension,
+    } = colors;
     PointStyle {
         size_px: map.point_size * pixels_per_point,
         // Always a fixed size: the map is a small overview.
@@ -114,6 +134,7 @@ pub(crate) fn map_point_style(
         background: theme.viewport_background(),
         difference,
         classes,
+        dimension,
     }
 }
 
@@ -121,21 +142,24 @@ impl Scene<'_> {
     /// The subcloud map's point style (see [`map_point_style`]).
     pub(crate) fn map_style(&self, pixels_per_point: f32) -> PointStyle {
         let clouds = self.clouds.as_ref();
-        map_point_style(
-            self.map_style,
-            clouds.point_colors(self.settings.color_mode),
-            clouds.heights(),
-            clouds.difference(self.settings, pixels_per_point, self.theme),
-            self.settings.class_filter(),
-            pixels_per_point,
-            self.theme,
-        )
+        let colors = MapColors {
+            color: clouds.point_colors(
+                self.settings.color_mode,
+                self.dimension.map(|style| &style.dimension),
+            ),
+            height: clouds.heights(),
+            difference: clouds.difference(self.settings, pixels_per_point, self.theme),
+            classes: self.settings.class_filter(),
+            dimension: self.dimension.cloned(),
+        };
+        map_point_style(self.map_style, colors, pixels_per_point, self.theme)
     }
 
     pub(crate) fn style(&self, pixels_per_point: f32, clip: Option<Footprint>) -> PointStyle {
         point_style(
             self.settings,
             self.clouds.as_ref(),
+            self.dimension,
             pixels_per_point,
             clip,
             self.theme,
@@ -349,15 +373,14 @@ mod tests {
 
     /// The map's style for `settings`, as the app builds it.
     fn map_style(settings: &Settings) -> PointStyle {
-        map_point_style(
-            &settings.map,
-            PerCloud::both(PointColor::Classification),
-            PerCloud::both(HeightKind::Elevation),
-            None,
-            ClassMask::ALL,
-            2.0,
-            &Theme::default(),
-        )
+        let colors = MapColors {
+            color: PerCloud::both(PointColor::Classification),
+            height: PerCloud::both(HeightKind::Elevation),
+            difference: None,
+            classes: ClassMask::ALL,
+            dimension: None,
+        };
+        map_point_style(&settings.map, colors, 2.0, &Theme::default())
     }
 
     #[test]

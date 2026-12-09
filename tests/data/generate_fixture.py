@@ -1,12 +1,21 @@
 """Generates tests/data/fixture.copc.laz, a small synthetic COPC file, or
-fixture-b.copc.laz, the same scene changed, to compare with it.
+fixture-b.copc.laz, the same scene changed, to compare with it, or
+fixture-dims.copc.laz, the same scene with intensity and an extra bytes
+dimension to colour by.
 
 Usage (needs `pdal` 2.6+ on PATH; Python standard library only):
 
     python tests/data/generate_fixture.py        # fixture.copc.laz
     python tests/data/generate_fixture.py b      # fixture-b.copc.laz only
+    python tests/data/generate_fixture.py dims   # fixture-dims.copc.laz only
 
-Each writes only its own file, so making B leaves the fixture's bytes alone.
+Each writes only its own file, so making B or dims leaves the fixture's bytes
+alone.
+
+Fixture dims has the fixture's points, at the same coordinates, with an
+Intensity and a float32 extra bytes dimension called Confidence (see
+`dims_values`). Their values come from a second LCG, so the scene's own
+random numbers, and so its points, are unchanged.
 
 The scene is deterministic (its own LCG, no `random`), asymmetric so a
 flipped or mirrored render is caught, and has known bounds because the
@@ -35,6 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUTPUTS = {
     "a": os.path.join(HERE, "fixture.copc.laz"),
     "b": os.path.join(HERE, "fixture-b.copc.laz"),
+    "dims": os.path.join(HERE, "fixture-dims.copc.laz"),
 }
 
 X0, Y0, Z0 = 500000.0, 5400000.0, 100.0
@@ -143,39 +153,82 @@ def add_shed(add):
             add(sx0 + sw, sy0 + j * 0.5, z, 6, (150, 150, 170))
 
 
+#: The intensity of fixture dims' brightest returns, like specular ones.
+SPECULAR = 65535
+
+
+def dims_values(points):
+    """Fixture dims' (Intensity, Confidence) for each of `points`, by what
+    the point is:
+
+    - Ground: intensity 600 to 2400, brighter to the north (± 100 noise);
+      confidence 0.95 in the west falling to 0.35 in the east.
+    - Building: intensity 4000 on the roof, 2500 on the walls; confidence 0.9.
+    - Trees: intensity 200 to 500; confidence 0.1 to 0.3.
+    - Hedge: intensity 1200; confidence 0.5.
+
+    Then about 1 % of points, anywhere, get intensity SPECULAR: a long tail
+    that a min-max range would spend most of its colours on.
+    """
+    rng = Lcg(20261209)
+    values = []
+    for x, y, _z, cls, r, g, b in points:
+        if cls == 2:
+            intensity = 600 + 1800 * y / DEPTH + (rng.unit() - 0.5) * 200
+            confidence = 0.95 - 0.6 * x / WIDTH
+        elif cls == 6:
+            intensity = 4000 if (r, g, b) == (200, 60, 50) else 2500
+            confidence = 0.9
+        elif cls == 5:
+            intensity = 200 + rng.unit() * 300
+            confidence = 0.1 + rng.unit() * 0.2
+        else:
+            intensity = 1200
+            confidence = 0.5
+        if rng.unit() < 0.01:
+            intensity = SPECULAR
+        values.append((int(intensity), round(confidence, 3)))
+    return values
+
+
 def main():
     variant = sys.argv[1] if len(sys.argv) > 1 else "a"
     if variant not in OUTPUTS:
-        sys.exit(f"usage: {sys.argv[0]} [b]")
+        sys.exit(f"usage: {sys.argv[0]} [b | dims]")
     output = OUTPUTS[variant]
-    points = scene(variant)
+    # Fixture dims is the fixture's scene with more dimensions.
+    points = scene("a" if variant == "dims" else variant)
+    dims = dims_values(points) if variant == "dims" else None
     with tempfile.TemporaryDirectory() as tmp:
         csv = os.path.join(tmp, "points.csv")
         with open(csv, "w", newline="\n") as f:
-            f.write("X,Y,Z,Classification,Red,Green,Blue\n")
-            for x, y, z, cls, r, g, b in points:
+            columns = "X,Y,Z,Classification,Red,Green,Blue"
+            f.write(columns + (",Intensity,Confidence\n" if dims else "\n"))
+            for index, (x, y, z, cls, r, g, b) in enumerate(points):
                 # 8-bit colours scaled to LAS's 16 bits.
-                f.write(
-                    f"{X0 + x:.2f},{Y0 + y:.2f},{z:.2f},{cls},{r * 257},{g * 257},{b * 257}\n"
-                )
-        pipeline = [
-            {"type": "readers.text", "filename": csv},
-            {
-                "type": "writers.copc",
-                "filename": output,
-                "scale_x": 0.01,
-                "scale_y": 0.01,
-                "scale_z": 0.01,
-                "offset_x": X0,
-                "offset_y": Y0,
-                "offset_z": Z0,
-                # Fixed header fields. The octree layout still varies run to
-                # run, so regenerating changes the bytes (see README.md).
-                "software_id": "copcat generate_fixture.py",
-                "creation_doy": 1,
-                "creation_year": 2026,
-            },
-        ]
+                line = f"{X0 + x:.2f},{Y0 + y:.2f},{z:.2f},{cls},{r * 257},{g * 257},{b * 257}"
+                if dims:
+                    intensity, confidence = dims[index]
+                    line += f",{intensity},{confidence}"
+                f.write(line + "\n")
+        writer = {
+            "type": "writers.copc",
+            "filename": output,
+            "scale_x": 0.01,
+            "scale_y": 0.01,
+            "scale_z": 0.01,
+            "offset_x": X0,
+            "offset_y": Y0,
+            "offset_z": Z0,
+            # Fixed header fields. The octree layout still varies run to
+            # run, so regenerating changes the bytes (see README.md).
+            "software_id": "copcat generate_fixture.py",
+            "creation_doy": 1,
+            "creation_year": 2026,
+        }
+        if dims:
+            writer["extra_dims"] = "Confidence=float"
+        pipeline = [{"type": "readers.text", "filename": csv}, writer]
         subprocess.run(
             ["pdal", "pipeline", "--stdin"],
             input=json.dumps(pipeline),
