@@ -89,9 +89,7 @@ impl FileServer {
                             }
                             fail_all.load(Ordering::SeqCst)
                         };
-                        if let Some(entry) = handle(stream, &root, addr, failing, gate) {
-                            log.lock().unwrap().push(entry);
-                        }
+                        handle(stream, &root, addr, failing, gate, &log);
                     });
                 }
             })
@@ -130,7 +128,9 @@ impl FileServer {
         format!("http://{}/{}", self.addr, path.trim_start_matches('/'))
     }
 
-    /// Every request answered so far, in the order they finished.
+    /// Every request answered so far, in the order they were answered. A
+    /// request is logged before its response is sent, so a client that has
+    /// read a response always finds its request here.
     pub fn requests(&self) -> Vec<Logged> {
         self.log.lock().unwrap().clone()
     }
@@ -155,7 +155,8 @@ fn handle(
     failing: Option<Range<u64>>,
     // Waits while the server is held, then says whether to fail.
     gate: impl FnOnce() -> bool,
-) -> Option<Logged> {
+    log: &Mutex<Vec<Logged>>,
+) -> Option<()> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line).ok()?;
@@ -184,7 +185,19 @@ fn handle(
         None => (target.to_owned(), None),
     };
     let base = format!("http://{addr}");
-    let status = if gate() {
+    // Logged before the response goes out: once the client has the response
+    // it may ask for the log, and the request has to be in it by then.
+    let record = |status: u16| {
+        log.lock().unwrap().push(Logged {
+            method: method.clone(),
+            path: path.clone(),
+            query,
+            range: range.clone(),
+            status,
+        });
+    };
+    if gate() {
+        record(503);
         let mut stream = stream;
         let _ = stream.write_all(
             b"HTTP/1.1 503 Service Unavailable
@@ -194,7 +207,6 @@ Content-Length: 0
 ",
         );
         let _ = stream.shutdown(Shutdown::Write);
-        503
     } else {
         respond(
             stream,
@@ -204,18 +216,15 @@ Content-Length: 0
             &path,
             range.as_deref(),
             failing,
-        )
-    };
-    Some(Logged {
-        method,
-        path,
-        query,
-        range,
-        status,
-    })
+            record,
+        );
+    }
+    Some(())
 }
 
-/// Writes the response and returns its status.
+/// Writes the response and returns its status, passing the status to
+/// `record` before anything is sent.
+#[allow(clippy::too_many_arguments)]
 fn respond(
     mut stream: TcpStream,
     root: &Path,
@@ -224,8 +233,13 @@ fn respond(
     path: &str,
     range: Option<&str>,
     failing: Option<Range<u64>>,
+    record: impl FnOnce(u16),
 ) -> u16 {
+    let mut record = Some(record);
     let mut send = |status: u16, reason: &str, headers: &[(&str, String)], body: &[u8]| {
+        if let Some(record) = record.take() {
+            record(status);
+        }
         let mut head = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\n");
         for (name, value) in headers {
             head.push_str(&format!("{name}: {value}\r\n"));
