@@ -563,6 +563,7 @@ impl ViewerApp {
             // Settings, which the settings window sets as defaults with no
             // cloud open.
             | Command::ToggleEdl
+            | Command::ToggleGrid
             | Command::SetColorMode(_)
             // Survey points are kept in the file's coordinates, so can be
             // added before a cloud is open.
@@ -665,6 +666,10 @@ impl ViewerApp {
             Command::ToggleEdl => {
                 let view = &mut self.settings.view;
                 view.edl_enabled = !view.edl_enabled;
+            }
+            Command::ToggleGrid => {
+                let grid = &mut self.settings.view.grid;
+                grid.enabled = !grid.enabled;
             }
             Command::SetColorMode(mode) => self.settings.view.color_mode = mode,
             Command::SaveImage => self.save_image(ctx),
@@ -792,7 +797,7 @@ impl ViewerApp {
                         });
                         let projection = Fold::new("projection", "Projection").default_open(true);
                         folding_section(ui, theme, projection, |ui| {
-                            view_ui(ui, camera, commands);
+                            view_ui(ui, camera, &mut settings.view.grid, commands);
                         });
                         let z_position = Fold::new("z_position", "Z position");
                         heights_action = folding_section(ui, theme, z_position, |ui| {

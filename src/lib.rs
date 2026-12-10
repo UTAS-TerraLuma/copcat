@@ -13,6 +13,7 @@ mod dimensions;
 mod export;
 mod format;
 mod gizmo;
+mod grid;
 mod heights;
 mod http_source;
 pub mod integrate;

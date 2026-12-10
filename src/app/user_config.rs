@@ -16,7 +16,7 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use crate::camera::{OrbitCamera, Projection};
 use crate::config::{
     self, Binding, ColorModeName, Config, Connectors, DifferenceConfig, DisplayConfig, EdlConfig,
-    Locations, PerformanceConfig, PointSizeModeName, Warning,
+    GridConfig, Locations, PerformanceConfig, PointSizeModeName, Warning,
 };
 use crate::theme::Theme;
 
@@ -163,6 +163,19 @@ pub(crate) fn apply_settings(config: &Config, settings: &mut Settings, camera: &
     if let Some(projection) = display.projection {
         camera.set_projection(projection);
     }
+    let grid = &mut view.grid;
+    if let Some(enabled) = display.grid.enabled {
+        grid.enabled = enabled;
+    }
+    if let Some(minor) = display.grid.minor {
+        grid.minor = minor;
+    }
+    if let Some(major) = display.grid.major {
+        grid.major = major;
+    }
+    if let Some(strength) = display.grid.strength {
+        grid.strength = strength;
+    }
     if let Some(budget) = config.performance.point_budget {
         view.lod.point_budget = budget;
     }
@@ -203,6 +216,12 @@ pub(crate) fn current_defaults(view: &ViewSettings, projection: Projection) -> C
                 depth_tolerance: Some(view.difference.depth_tolerance),
             },
             projection: Some(projection),
+            grid: GridConfig {
+                enabled: Some(view.grid.enabled),
+                minor: Some(view.grid.minor),
+                major: Some(view.grid.major),
+                strength: Some(view.grid.strength),
+            },
         },
         performance: PerformanceConfig {
             point_budget: Some(view.lod.point_budget),
@@ -716,6 +735,12 @@ mod tests {
                 point_budget: 1_234_567,
                 ..defaults.lod
             },
+            grid: crate::app::settings::GridSettings {
+                enabled: false,
+                minor: 0.5,
+                major: 25.0,
+                strength: 1.75,
+            },
             ..defaults
         };
         let config = current_defaults(&view, Projection::Orthographic);
@@ -726,6 +751,25 @@ mod tests {
         apply_settings(&read, &mut settings, &mut camera);
         assert_eq!(settings.view, view);
         assert_eq!(camera.projection(), Projection::Orthographic);
+    }
+
+    #[test]
+    fn grid_settings_should_apply_only_what_the_file_sets() {
+        let (config, warnings) = Config::parse(
+            r#"{"display": {"grid": {"enabled": false, "major": 50}}}"#,
+            None,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut settings = Settings::default();
+        apply_settings(&config, &mut settings, &mut OrbitCamera::default());
+        let grid = settings.view.grid;
+        assert!(!grid.enabled);
+        assert_eq!(grid.major, 50.0);
+        let defaults = Settings::default().view.grid;
+        assert_eq!(
+            (grid.minor, grid.strength),
+            (defaults.minor, defaults.strength)
+        );
     }
 
     #[test]

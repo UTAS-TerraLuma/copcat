@@ -8,6 +8,7 @@ use crate::classification::ClassMask;
 use crate::cloud::PerCloud;
 use crate::difference::DifferenceStyle;
 use crate::gizmo;
+use crate::grid::GridStyle;
 use crate::heights::HeightKind;
 use crate::lod;
 use crate::renderer::{
@@ -20,7 +21,9 @@ use super::camera_input::camera_controls;
 use super::clouds::{Clouds, CloudsMut};
 use super::commands::Command;
 use super::session::Views;
-use super::settings::{DiagnosticsSettings, MapStyleSettings, PointSizeMode, ViewSettings};
+use super::settings::{
+    DiagnosticsSettings, GridSettings, MapStyleSettings, PointSizeMode, ViewSettings,
+};
 use super::subcloud_tool::SubcloudTool;
 use super::survey::Survey;
 use super::survey_overlay;
@@ -91,7 +94,23 @@ pub(crate) fn point_style(
         difference: clouds.difference(settings, pixels_per_point, theme),
         classes: settings.class_filter(),
         dimension: dimension.cloned(),
+        grid: grid_style(&settings.grid, clouds, theme),
     }
+}
+
+/// The grid `settings` ask for, in `theme`'s colours, on whole metres of the
+/// primary cloud's coordinates (which both clouds are drawn in); `None` if
+/// it's off.
+fn grid_style(settings: &GridSettings, clouds: Clouds<'_>, theme: &Theme) -> Option<GridStyle> {
+    let [minor_color, major_color] = theme.grid_colors();
+    settings.enabled.then_some(GridStyle {
+        minor: settings.minor,
+        major: settings.major,
+        minor_color,
+        major_color,
+        strength: settings.strength,
+        origin: clouds.a.info.origin,
+    })
 }
 
 /// How the subcloud map colours its points: as the 3D view does.
@@ -135,6 +154,8 @@ pub(crate) fn map_point_style(
         difference,
         classes,
         dimension,
+        // A small overview with the subcloud drawn over it: no grid.
+        grid: None,
     }
 }
 

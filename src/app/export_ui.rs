@@ -376,6 +376,11 @@ pub(crate) fn render_args(
             edl_radius: settings.edl.radius_px * pixels_per_point,
             point_budget: settings.lod.point_budget,
             target_spacing: settings.lod.target_spacing_px,
+            // Only drawn in an orthographic view, as on screen.
+            grid: settings.grid.enabled,
+            grid_minor: settings.grid.minor,
+            grid_major: settings.grid.major,
+            grid_strength: settings.grid.strength,
         },
         heights: heights.clone(),
     }

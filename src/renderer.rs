@@ -1,13 +1,16 @@
 //! Renders point cloud nodes into an offscreen texture that egui displays as an image.
 //!
-//! Each frame runs up to four passes into the same colour texture:
+//! Each frame runs up to five passes into the same colour texture:
 //! 1. points (colour + depth),
-//! 2. eye-dome lighting, which reads that depth and darkens the colour,
-//! 3. survey point markers that the clouds may hide, depth-tested against
+//! 2. in orthographic views, the grid behind them ([`PointStyle::grid`]),
+//!    only where no point was drawn and writing no depth, so the passes
+//!    after it see the points alone,
+//! 3. eye-dome lighting, which reads that depth and darkens the colour,
+//! 4. survey point markers that the clouds may hide, depth-tested against
 //!    the points of every cloud drawn but not shaded by EDL; then the depth under each is read into
 //!    a small texture of its own, and back to the CPU a frame or so later
 //!    (see [`Viewport::set_markers`]),
-//! 4. debug lines, depth-tested against the points but not shaded by EDL.
+//! 5. debug lines, depth-tested against the points but not shaded by EDL.
 //!
 //! The points can come from two clouds at once (see [`CloudSlot`]): nodes
 //! are kept by [`NodeId`], and how each cloud's points are coloured is in
@@ -38,6 +41,7 @@ use crate::classification::{self, ClassMask};
 use crate::cloud::{CloudSlot, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
 use crate::dimensions::{NodeScalar, ScalarDimension};
+use crate::grid::{self, GridStyle};
 use crate::heights::{HeightKind, PerHeight};
 use crate::loader::NodePoints;
 use crate::lod;
@@ -515,6 +519,9 @@ pub struct PointStyle {
     /// The dimension clouds coloured by [`PointColor::Dimension`] show, and
     /// over what range.
     pub dimension: Option<DimensionStyle>,
+    /// The grid drawn behind the points in an orthographic view; None
+    /// draws none. Nothing is drawn in perspective either way.
+    pub grid: Option<GridStyle>,
 }
 
 /// Colouring by a dimension: which, and the values at the ends of the
@@ -550,6 +557,10 @@ pub struct PointRenderer {
     line_pipeline: wgpu::RenderPipeline,
     edl_pipeline: wgpu::RenderPipeline,
     marker_pipeline: wgpu::RenderPipeline,
+    /// Draws the grid behind the points: see `grid.wgsl`.
+    grid_pipeline: wgpu::RenderPipeline,
+    /// The grid's uniforms, bound per viewport.
+    grid_bind_group_layout: wgpu::BindGroupLayout,
     /// Reads the depth under markers; see `probes.wgsl`.
     probe_pipeline: wgpu::RenderPipeline,
     /// For the markers and probes to read the points' depth. Its bind group
@@ -598,6 +609,9 @@ pub struct Viewport {
     nodes: NodeUniformBuffer,
     edl_uniform_buffer: wgpu::Buffer,
     difference_uniform_buffer: wgpu::Buffer,
+    /// [`grid::GridUniforms`], and the bind group that reads them.
+    grid_uniform_buffer: wgpu::Buffer,
+    grid_bind_group: wgpu::BindGroup,
     /// Created on the first `render`, and again when the size changes.
     target: Option<RenderTarget>,
     /// Each cloud's own image, for colouring by difference. Created on the
@@ -1042,6 +1056,34 @@ impl PointRenderer {
             },
         );
 
+        let grid_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("grid_bind_group_layout"),
+                entries: &[uniform_layout_entry(0, wgpu::ShaderStages::FRAGMENT)],
+            });
+        let grid_pipeline = create_pipeline(
+            device,
+            PipelineConfig {
+                label: "grid_pipeline",
+                layout: &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("grid_pipeline_layout"),
+                    bind_group_layouts: &[
+                        Some(&grid_bind_group_layout),
+                        Some(&depth_read_bind_group_layout),
+                    ],
+                    immediate_size: 0,
+                }),
+                shader: &device.create_shader_module(wgpu::include_wgsl!("grid.wgsl")),
+                vertex_entry: "vs_main",
+                vertex_buffers: &[],
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                // The shader reads the depth itself, drawing only where no
+                // point is, and leaves it as it is.
+                depth: None,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            },
+        );
+
         let probe_shader = device.create_shader_module(wgpu::include_wgsl!("probes.wgsl"));
         let probe_attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32x2];
         let probe_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1098,6 +1140,8 @@ impl PointRenderer {
             line_pipeline,
             edl_pipeline,
             marker_pipeline,
+            grid_pipeline,
+            grid_bind_group_layout,
             probe_pipeline,
             depth_read_bind_group_layout,
             difference_pipeline,
@@ -1127,9 +1171,21 @@ impl PointRenderer {
                 resource: uniform_buffer.as_entire_binding(),
             }],
         });
+        let grid_uniform_buffer =
+            create_uniform_buffer(device, "grid_uniforms", size_of::<grid::GridUniforms>());
+        let grid_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("grid_bind_group"),
+            layout: &self.grid_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: grid_uniform_buffer.as_entire_binding(),
+            }],
+        });
         Viewport {
             uniform_buffer,
             bind_group,
+            grid_uniform_buffer,
+            grid_bind_group,
             nodes: self.create_node_uniforms(64),
             edl_uniform_buffer: create_uniform_buffer(
                 device,
@@ -1500,6 +1556,34 @@ impl PointRenderer {
                 style.height,
                 &draws,
             );
+        }
+
+        // After the points (or the difference pass, which writes their
+        // depth), so it can draw only where none is, and before eye-dome
+        // lighting, which then outlines the points over it as over the
+        // background.
+        let grid = style
+            .grid
+            .as_ref()
+            .and_then(|grid| grid::uniforms(camera, size, grid));
+        if let Some(uniforms) = grid {
+            self.queue.write_buffer(
+                &viewport.grid_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&uniforms),
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("grid_pass"),
+                color_attachments: &[Some(color_attachment(&target.color, wgpu::LoadOp::Load))],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.grid_pipeline);
+            pass.set_bind_group(0, &viewport.grid_bind_group, &[]);
+            pass.set_bind_group(1, &target.depth_read_bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         if style.edl.is_some() {

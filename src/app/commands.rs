@@ -63,6 +63,8 @@ pub(crate) enum Command {
     ResetView,
     /// Turn eye-dome lighting on or off.
     ToggleEdl,
+    /// Turn the grid behind the points in orthographic views on or off.
+    ToggleGrid,
     SetColorMode(ColorMode),
     /// Save the 3D view as a PNG, once the detail for it has loaded.
     SaveImage,
@@ -202,6 +204,7 @@ impl Command {
             Self::ToggleProjection,
             Self::ResetView,
             Self::ToggleEdl,
+            Self::ToggleGrid,
         ]);
         commands.extend(ColorMode::ALL.map(Self::SetColorMode));
         commands.extend([
@@ -252,6 +255,7 @@ impl Command {
             Self::ToggleProjection,
             Self::ResetView,
             Self::ToggleEdl,
+            Self::ToggleGrid,
         ];
         commands.extend(ColorMode::ALL.map(Self::SetColorMode));
         commands.extend([
@@ -353,6 +357,11 @@ impl Command {
             ),
             Self::ResetView => info("view.reset", "Reset view", None),
             Self::ToggleEdl => info("display.toggle_edl", "Toggle eye-dome lighting", None),
+            Self::ToggleGrid => info(
+                "display.toggle_grid",
+                "Toggle grid in orthographic views",
+                None,
+            ),
             Self::SetColorMode(ColorMode::Height) => {
                 info("display.color_height", "Colour by height", None)
             }

@@ -86,7 +86,7 @@ Two keyboard shortcuts get you everywhere else:
   session or one of your STAC sources, or choose **From file…**, **From URL…** or
   **From STAC…**.
 - **Ctrl+P, the command palette** (also **View > Command palette**): search the
-  viewer's commands and run one: the projection, colour, eye-dome lighting, saving
+  viewer's commands and run one: the projection, the grid, colour, eye-dome lighting, saving
   an image, the settings, the data sources and more.
 
 In either, Up and Down move through the list, Enter chooses, and Esc goes back a level
@@ -232,6 +232,28 @@ To render the view you're looking at, click **Copy as command** in the viewer an
 paste the command it copies. Run `copcat render --help` for the camera and style
 options.
 
+## The grid in orthographic views
+
+In an orthographic view the viewer draws a grid behind the points as a scale: light
+lines every metre and slightly stronger ones every 10 metres, on whole metres of the
+file's coordinates, so they stay put as you pan. In the top and bottom views it lies
+flat, measuring easting and northing; in the front, back, left and right views (and
+any level view) it stands upright facing you, measuring along the screen and up in
+height. In a tilted orthographic view it lies flat at the height of the point you
+orbit around, like a floor. Lines fade out as they get too close together to see, so
+zooming out loses the metre lines first and then the 10 metre ones. Points are drawn
+over it, and it doesn't change eye-dome lighting or which survey points the cloud
+hides. Perspective views have no grid.
+
+The grid's controls are under **Projection** in the Point cloud window while the view
+is orthographic, and in the Settings window: **Grid** turns it on or off (also
+**Toggle grid in orthographic views** in the command palette), **Minor (m)** and
+**Major (m)** set the spacings and **Line strength** how strongly the lines are
+drawn. Saved images include it. `copcat render` draws it only with `--grid`
+(`--grid-minor`, `--grid-major` and `--grid-strength` set the rest), which
+**Copy as command** adds when the grid is on. The small overview map in Subcloud
+mode has none.
+
 ## Survey points
 
 Known points, such as GNSS rover shots or ground control, can be drawn over the cloud
@@ -268,7 +290,7 @@ it's drawn at height above ground. Saved images and `copcat render` leave them o
 **File > Settings…** (or **Settings…** in the command palette) opens the Settings
 window: the theme, the default rendering settings (colour, point size, eye-dome
 lighting and level of detail, as under **Rendering** in the Point cloud window, and
-there even with no cloud open) with **Save current rendering settings as defaults**
+there even with no cloud open, then the grid in orthographic views) with **Save current rendering settings as defaults**
 below them, and buttons that open the settings files to edit by hand.
 
 The viewer reads its settings from JSON files, as VS Code and Zed do:
@@ -313,7 +335,13 @@ Every key, with its default:
       "depthEnabled": true,         // also match by depth
       "depthTolerance": 0.5         // 0.05 to 10 (metres)
     },
-    "projection": "perspective"     // or "orthographic"
+    "projection": "perspective",    // or "orthographic"
+    "grid": {                       // behind the points in orthographic views
+      "enabled": true,
+      "minor": 1.0,                 // light lines, 0.01 to 10000 (metres)
+      "major": 10.0,                // slightly stronger lines (metres)
+      "strength": 1.0               // 0.1 to 4
+    }
   },
   "performance": {                  // Level of detail, under Rendering
     "pointBudget": 5000000,         // 500000 to 30000000
@@ -377,6 +405,7 @@ the subcloud tools and the views from each side). The commands are:
 | `view.retry_failed_nodes` | Retry failed nodes | |
 | `view.toggle_diagnostics` | Toggle diagnostics | Ctrl+Shift+D |
 | `display.toggle_edl` | Toggle eye-dome lighting | |
+| `display.toggle_grid` | Toggle grid in orthographic views | |
 | `display.color_height`, `display.color_rgb`, `display.color_class`, `display.color_dimension`, `display.color_difference` | Colour by height, RGB, classification, a dimension (intensity, …), difference between the clouds | |
 | `export.save_image` | Save image… | Ctrl+S |
 | `export.copy_command` | Copy render command | |
@@ -407,7 +436,7 @@ close it, unless you save it. The settings commands (in the command palette, the
 - **Save current rendering settings as defaults** (also **Save as defaults** at the
   foot of the Rendering section) writes the display and performance settings
   (colour, point size mode, fill, smallest and largest adaptive sizes, fixed point
-  size, eye-dome lighting, projection, point budget and spacing) into the user file,
+  size, eye-dome lighting, projection, grid, point budget and spacing) into the user file,
   keeping its other keys. The file is rewritten as plain JSON, so its comments are
   lost.
 - **Select theme…** lists the themes, Graphite Dark (the default) and Graphite Light,

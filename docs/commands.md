@@ -95,6 +95,7 @@ bound in `keybindings`.
 | Command | Shortcut | Id | In the palette |
 |---|---|---|---|
 | Toggle eye-dome lighting | | `display.toggle_edl` | yes |
+| Toggle grid in orthographic views | | `display.toggle_grid` | yes |
 | Colour by height | | `display.color_height` | yes |
 | Colour by RGB | | `display.color_rgb` | yes |
 | Colour by classification | | `display.color_class` | yes |

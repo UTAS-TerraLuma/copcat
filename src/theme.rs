@@ -101,6 +101,10 @@ pub struct Colors {
     pub difference_both: Color32,
     pub difference_a: Color32,
     pub difference_b: Color32,
+    /// The grid behind the points in orthographic views: the light lines
+    /// and the slightly stronger ones, see-through over `viewport`.
+    pub grid_minor: Color32,
+    pub grid_major: Color32,
 }
 
 /// The two typefaces and the text sizes.
@@ -219,6 +223,9 @@ impl Default for Theme {
                 difference_both: Color32::from_rgb(0x8C, 0x8C, 0x8C),
                 difference_a: Color32::from_rgb(0xD5, 0x5E, 0x00),
                 difference_b: Color32::from_rgb(0x56, 0xB4, 0xE9),
+                // White, faint: a little lighter than the viewport.
+                grid_minor: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 16),
+                grid_major: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 30),
             },
             fonts: Fonts {
                 ui: FontChoice {
@@ -313,6 +320,9 @@ impl Theme {
                 difference_both: Color32::from_rgb(0x5C, 0x5C, 0x5C),
                 difference_a: Color32::from_rgb(0xD5, 0x5E, 0x00),
                 difference_b: Color32::from_rgb(0x00, 0x72, 0xB2),
+                // Black, faint: a little darker than the viewport.
+                grid_minor: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 20),
+                grid_major: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 38),
             },
             shape: Shape {
                 popup_shadow: Shadow {
@@ -628,6 +638,12 @@ impl Theme {
         }
     }
 
+    /// The grid's light and stronger lines, as the renderer takes them:
+    /// straight (not premultiplied) RGBA bytes.
+    pub fn grid_colors(&self) -> [[u8; 4]; 2] {
+        [self.colors.grid_minor, self.colors.grid_major].map(|c| c.to_srgba_unmultiplied())
+    }
+
     /// The X, Y and Z axis colours.
     pub fn axis_colors(&self) -> [Color32; 3] {
         [
@@ -830,6 +846,41 @@ mod tests {
             }
             let distinct: std::collections::HashSet<_> = colors.iter().collect();
             assert_eq!(distinct.len(), 3, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn grid_lines_should_be_subtle_with_the_major_ones_slightly_stronger() {
+        for built_in in THEMES {
+            let theme = (built_in.make)();
+            let viewport = theme.colors.viewport;
+            // A line's colour where it covers a whole pixel of the viewport.
+            let over_viewport = |[r, g, b, a]: [u8; 4]| {
+                let mix = |line: u8, under: u8| {
+                    let a = f32::from(a) / 255.0;
+                    (f32::from(line) * a + f32::from(under) * (1.0 - a)).round() as u8
+                };
+                Color32::from_rgb(
+                    mix(r, viewport.r()),
+                    mix(g, viewport.g()),
+                    mix(b, viewport.b()),
+                )
+            };
+            let [minor, major] = theme.grid_colors().map(over_viewport);
+            let (minor, major) = (
+                contrast_ratio(minor, viewport),
+                contrast_ratio(major, viewport),
+            );
+            assert!(
+                (1.05..1.3).contains(&minor),
+                "{}: minor {minor}:1",
+                theme.name
+            );
+            assert!(
+                major > minor && major < 1.5,
+                "{}: major {major}:1, minor {minor}:1",
+                theme.name
+            );
         }
     }
 

@@ -221,7 +221,7 @@ impl OrbitCamera {
     }
 
     /// Unit vector from the target towards the eye.
-    fn backward(&self) -> Vec3 {
+    pub fn backward(&self) -> Vec3 {
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
         Vec3::new(cos_pitch * cos_yaw, cos_pitch * sin_yaw, sin_pitch)
@@ -229,14 +229,14 @@ impl OrbitCamera {
 
     /// Screen-up as a world direction. Tilting with the pitch, rather than
     /// always using +Z, keeps it valid when looking straight down.
-    fn up(&self) -> Vec3 {
+    pub fn up(&self) -> Vec3 {
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
         Vec3::new(-sin_pitch * cos_yaw, -sin_pitch * sin_yaw, cos_pitch)
     }
 
     /// Screen-right as a world direction. Always horizontal.
-    fn right(&self) -> Vec3 {
+    pub fn right(&self) -> Vec3 {
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
         Vec3::new(-sin_yaw, cos_yaw, 0.0)
     }

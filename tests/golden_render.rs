@@ -372,6 +372,258 @@ fn east_view_should_match_golden() {
     assert_matches_golden("east_height", &image);
 }
 
+/// A grid line found in a row or column of a grid render: where its centre
+/// is, in pixels, and how much it lightens or darkens the background in
+/// all, which (unlike its strongest pixel) doesn't depend on where it falls
+/// between pixel centres.
+#[derive(Debug)]
+struct Line {
+    at: f64,
+    weight: u32,
+}
+
+/// The grid lines `grid` adds to `plain` (the same render without the
+/// grid) along the pixels `along` gives: runs of pixels that differ, each
+/// centred where the difference weighs most.
+fn grid_lines(
+    grid: &Rgb,
+    plain: &Rgb,
+    along: impl Iterator<Item = (u32, u32)>,
+    position: impl Fn((u32, u32)) -> u32,
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut run: Vec<(f64, u32)> = Vec::new();
+    let mut finish = |run: &mut Vec<(f64, u32)>| {
+        if !run.is_empty() {
+            let total: u32 = run.iter().map(|(_, d)| d).sum();
+            let at = run.iter().map(|(p, d)| p * f64::from(*d)).sum::<f64>() / f64::from(total);
+            lines.push(Line { at, weight: total });
+            run.clear();
+        }
+    };
+    for pixel in along {
+        let (a, b) = (grid.at(pixel.0, pixel.1), plain.at(pixel.0, pixel.1));
+        let difference: u32 = (0..3).map(|c| u32::from(a[c].abs_diff(b[c]))).sum();
+        if difference > 0 {
+            // A pixel's centre is half a pixel in.
+            run.push((f64::from(position(pixel)) + 0.5, difference));
+        } else {
+            finish(&mut run);
+        }
+    }
+    finish(&mut run);
+    lines
+}
+
+/// The grid lines down row `y`, across the image.
+fn lines_across(grid: &Rgb, plain: &Rgb, y: u32) -> Vec<Line> {
+    grid_lines(grid, plain, (0..grid.width).map(|x| (x, y)), |(x, _)| x)
+}
+
+/// The grid lines down column `x`.
+fn lines_down(grid: &Rgb, plain: &Rgb, x: u32) -> Vec<Line> {
+    grid_lines(grid, plain, (0..grid.height).map(|y| (x, y)), |(_, y)| y)
+}
+
+/// Every point the plain render draws, the grid render draws the same: the
+/// grid is only drawn behind them.
+fn assert_points_unchanged(grid: &Rgb, plain: &Rgb) {
+    let background = most_common(plain);
+    let changed = (0..plain.height)
+        .flat_map(|y| (0..plain.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_drawn(plain.at(x, y), background) && grid.at(x, y) != plain.at(x, y))
+        .count();
+    assert_eq!(changed, 0, "points changed by the grid");
+}
+
+/// `lines`, all at whole multiples of `spacing` pixels from `zero` (within
+/// a pixel), and as many as fit in `length` pixels.
+fn assert_spaced(lines: &[Line], zero: f64, spacing: f64, length: u32, what: &str) {
+    let at: Vec<f64> = lines.iter().map(|line| line.at).collect();
+    for &x in &at {
+        let steps = (x - zero) / spacing;
+        let off = (steps - steps.round()).abs() * spacing;
+        assert!(
+            off < 1.0,
+            "{what}: a line at {x:.1}, {off:.1} px off; {at:.1?}"
+        );
+    }
+    let expected = (0..=(f64::from(length) / spacing) as i32 + 1)
+        .flat_map(|i| [zero + f64::from(i) * spacing, zero - f64::from(i) * spacing])
+        .filter(|&x| (1.0..f64::from(length) - 1.0).contains(&x))
+        .map(|x| (x * 10.0).round() as i64)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert_eq!(at.len(), expected, "{what}: {at:.1?}");
+}
+
+/// Straight down at the whole site with the grid on. About 1.5 px a metre, so
+/// only the 10 m lines show, faded the metre lines out. They're on whole
+/// tens of metres of easting and northing: the target, the site's centre at
+/// 500 050 E, 5 400 030 N, is where two of them cross, and the site's west
+/// and east edges (500 000 and 500 100 E) are on lines too. The points are
+/// drawn exactly as without the grid.
+#[test]
+fn top_view_grid_should_have_lines_every_ten_metres_on_the_files_coordinates() {
+    let flags = [
+        "--view",
+        "top",
+        "--color",
+        "classification",
+        "--no-edl",
+        "--point-size",
+        "3",
+    ];
+    let Some(plain) = render("top_grid_plain", &flags) else {
+        return;
+    };
+    let Some(image) = render("top_grid", &[&flags[..], &["--grid"]].concat()) else {
+        return;
+    };
+    assert_points_unchanged(&image, &plain);
+    let (_, [x0, y0, x1, y1]) = drawn(&plain);
+    // The drawn box is the site and half a point either side.
+    let px_per_metre = f64::from(x1 + 1 - x0 - 3) / 100.0;
+    assert!(
+        (1.2..4.0).contains(&px_per_metre),
+        "{px_per_metre} px a metre"
+    );
+    let (centre_x, centre_y) = (f64::from(WIDTH) / 2.0, f64::from(HEIGHT) / 2.0);
+
+    // Above the site, the lines of constant easting, 10 m apart.
+    assert!(y0 > 4, "no room above the site: {y0}");
+    let across = lines_across(&image, &plain, 1);
+    let ten_metres = across[across.len() / 2].at - across[across.len() / 2 - 1].at;
+    assert!(
+        (ten_metres - 10.0 * px_per_metre).abs() < 1.0,
+        "lines {ten_metres} px apart, {px_per_metre} px a metre"
+    );
+    assert_spaced(&across, centre_x, ten_metres, WIDTH, "eastings");
+    let site_edges = [f64::from(x0) + 1.5, f64::from(x1) - 0.5];
+    for edge in site_edges {
+        assert!(
+            across.iter().any(|line| (line.at - edge).abs() < 2.0),
+            "no line at the site's edge, x = {edge}: {across:?}"
+        );
+    }
+    // Down a column between lines of easting, the lines of constant
+    // northing where the site leaves room, above and below it.
+    let column = lines_down(&image, &plain, WIDTH / 2 + (ten_metres / 2.0) as u32)
+        .into_iter()
+        .filter(|line| line.at < f64::from(y0) - 1.0 || line.at > f64::from(y1) + 2.0)
+        .collect::<Vec<_>>();
+    for line in &column {
+        let steps = (line.at - centre_y) / ten_metres;
+        assert!(
+            (steps - steps.round()).abs() * ten_metres < 1.0,
+            "a line of northing at y = {:.1}",
+            line.at
+        );
+    }
+    // A pixel on a line is lighter than the background, faintly.
+    let background = most_common(&plain);
+    let lightest = across.iter().map(|line| line.weight).max().unwrap();
+    assert!(
+        (15..=120).contains(&lightest),
+        "lines lighten by {lightest} over {background:?}"
+    );
+
+    assert_matches_golden("top_grid", &image);
+}
+
+/// From the south, level and close, the grid stands upright facing the
+/// camera: lines every metre along the easting and up the height, every
+/// tenth stronger, on whole metres of the file's coordinates. The target is
+/// at 500 050 E, 118 m up, so a strong line runs down the middle, and the
+/// top half is sky above the trees in front of the camera.
+#[test]
+fn front_view_grid_should_stand_up_facing_the_camera() {
+    let flags = [
+        "--view",
+        "front",
+        "--target",
+        "500050,5400030,118",
+        "--distance",
+        "18",
+        "--color",
+        "height",
+        "--no-edl",
+        "--point-size",
+        "3",
+    ];
+    let Some(plain) = render("front_grid_plain", &flags) else {
+        return;
+    };
+    let Some(image) = render("front_grid", &[&flags[..], &["--grid"]].concat()) else {
+        return;
+    };
+    assert_points_unchanged(&image, &plain);
+    let centre_x = f64::from(WIDTH) / 2.0;
+    let centre_y = f64::from(HEIGHT) / 2.0;
+
+    // Along the top row, the sky above everything: a line every metre.
+    let across = lines_across(&image, &plain, 2);
+    let gaps: Vec<f64> = across.windows(2).map(|w| w[1].at - w[0].at).collect();
+    let mut sorted = gaps.clone();
+    sorted.sort_by(f64::total_cmp);
+    let metre = sorted[sorted.len() / 2];
+    // 0.83 × 18 m tall over 200 px.
+    let expected = f64::from(HEIGHT) / (0.83 * 18.0);
+    assert!(
+        (metre - expected).abs() < 1.0,
+        "{metre} px a metre, not {expected}"
+    );
+    assert_spaced(&across, centre_x, metre, WIDTH, "eastings");
+    // The stronger lines are every tenth, one at 500 050 E down the middle.
+    let strongest = across.iter().map(|line| line.weight).max().unwrap();
+    let major: Vec<f64> = across
+        .iter()
+        .filter(|line| line.weight * 4 > strongest * 3)
+        .map(|line| line.at)
+        .collect();
+    assert!(!major.is_empty());
+    for x in &major {
+        let steps = (x - centre_x) / (10.0 * metre);
+        assert!(
+            (steps - steps.round()).abs() * 10.0 * metre < 1.0,
+            "a strong line at x = {x:.1}: {major:.1?}"
+        );
+    }
+    assert!(
+        major.iter().any(|x| (x - centre_x).abs() < 1.0),
+        "{major:.1?}"
+    );
+    let weakest = across.iter().map(|line| line.weight).min().unwrap();
+    assert!(strongest > weakest, "the 10 m lines are stronger");
+
+    // Down a column, in the sky above the target (118 m): lines every metre
+    // of height, the one at 120 m stronger.
+    let down: Vec<Line> = lines_down(&image, &plain, 3)
+        .into_iter()
+        .filter(|line| line.at < centre_y - 2.0)
+        .collect();
+    let heights: Vec<f64> = down
+        .iter()
+        .map(|line| 118.0 + (centre_y - line.at) / metre)
+        .collect();
+    for height in &heights {
+        assert!(
+            (height - height.round()).abs() * metre < 1.0,
+            "{heights:.2?}"
+        );
+    }
+    let at_120 = down
+        .iter()
+        .find(|line| (118.0 + (centre_y - line.at) / metre - 120.0).abs() < 0.3)
+        .expect("a line at 120 m");
+    assert!(
+        down.iter().all(|line| line.weight <= at_120.weight),
+        "{down:?}"
+    );
+
+    assert_matches_golden("front_grid", &image);
+}
+
 /// What a pixel of a difference render shows, by its hue: the theme's grey,
 /// vermilion and sky blue keep their hue when eye-dome lighting darkens
 /// them.

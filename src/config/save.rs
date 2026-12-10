@@ -24,7 +24,8 @@ pub(crate) const USER_TEMPLATE: &str = r#"// Copcat user settings. Every key is 
   //   "pointSize": 2.0,              // fixed: 1 to 10 (doesn't pick fixed)
   //   "edl": { "enabled": true, "strength": 1.0, "radius": 1.4 },
   //   "difference": { "tolerancePx": 2.0, "depthEnabled": true, "depthTolerance": 0.5 },
-  //   "projection": "perspective"    // or "orthographic"
+  //   "projection": "perspective",   // or "orthographic"
+  //   "grid": { "enabled": true, "minor": 1.0, "major": 10.0, "strength": 1.0 }
   // },
   // "performance": { "pointBudget": 5000000, "spacingPx": 2.0 },
   // "export": { "matchView": true, "width": 1920, "height": 1080 },

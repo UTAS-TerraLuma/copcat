@@ -39,7 +39,8 @@ const FULL: &str = r#"{
     "maxPointSize": 32.0,
     "edl": { "enabled": false, "strength": 2.0, "radius": 2.5 },
     "difference": { "tolerancePx": 3.0, "depthEnabled": true, "depthTolerance": 1.5 },
-    "projection": "orthographic"
+    "projection": "orthographic",
+    "grid": { "enabled": false, "minor": 0.5, "major": 5.0, "strength": 2.0 }
   },
   "performance": { "pointBudget": 2000000, "spacingPx": 4.0 },
   "export": { "matchView": false, "width": 800, "height": 600 },
@@ -77,6 +78,15 @@ fn a_full_file_should_set_everything() {
         }
     );
     assert_eq!(config.display.projection, Some(Projection::Orthographic));
+    assert_eq!(
+        config.display.grid,
+        GridConfig {
+            enabled: Some(false),
+            minor: Some(0.5),
+            major: Some(5.0),
+            strength: Some(2.0),
+        }
+    );
     assert_eq!(config.performance.point_budget, Some(2_000_000));
     assert_eq!(config.performance.spacing_px, Some(4.0));
     assert_eq!(config.export.match_view, Some(false));
@@ -147,6 +157,7 @@ fn templates_should_be_valid_once_uncommented() {
     assert!(user.display.min_point_size.is_some());
     assert!(user.display.max_point_size.is_some());
     assert!(user.display.point_size.is_some());
+    assert_eq!(user.display.grid.enabled, Some(true));
     assert_eq!(user.connectors.stac.len(), 1);
     assert_eq!(user.keybindings.len(), 2);
     let workspace = parse_clean(&uncomment(WORKSPACE_TEMPLATE));
@@ -292,6 +303,43 @@ fn numbers_out_of_range_should_be_clamped_with_a_warning() {
     assert_eq!(
         warnings[1].message,
         "display.fill is 0.1, outside 0.5 to 4; using 0.5"
+    );
+}
+
+#[test]
+fn grid_values_out_of_range_should_be_clamped_with_a_warning() {
+    let (config, warnings) = parse(
+        r#"{"display": {"grid": {"minor": 0, "major": 1e9, "strength": 10, "colour": "red"}}}"#,
+    );
+    assert_eq!(
+        config.display.grid,
+        GridConfig {
+            enabled: None,
+            minor: Some(*ranges::GRID_SPACING.start()),
+            major: Some(*ranges::GRID_SPACING.end()),
+            strength: Some(*ranges::GRID_STRENGTH.end()),
+        }
+    );
+    let messages = messages(&warnings);
+    assert_eq!(messages.len(), 4, "{messages:#?}");
+    assert!(
+        messages.contains(&"unknown setting display.grid.colour".to_owned()),
+        "{messages:#?}"
+    );
+}
+
+#[test]
+fn merge_should_layer_grid_settings_key_by_key() {
+    let user = parse_clean(r#"{"display": {"grid": {"minor": 2, "major": 20}}}"#);
+    let workspace = parse_clean(r#"{"display": {"grid": {"enabled": false, "major": 50}}}"#);
+    assert_eq!(
+        user.merge(workspace).display.grid,
+        GridConfig {
+            enabled: Some(false),
+            minor: Some(2.0),
+            major: Some(50.0),
+            strength: None,
+        }
     );
 }
 
@@ -721,6 +769,17 @@ prop_compose! {
 }
 
 prop_compose! {
+    fn arb_grid()(
+        enabled in proptest::option::of(any::<bool>()),
+        minor in proptest::option::of(in_range(ranges::GRID_SPACING)),
+        major in proptest::option::of(in_range(ranges::GRID_SPACING)),
+        strength in proptest::option::of(in_range(ranges::GRID_STRENGTH)),
+    ) -> GridConfig {
+        GridConfig { enabled, minor, major, strength }
+    }
+}
+
+prop_compose! {
     fn arb_config()(
         theme in proptest::option::of("[a-z]{1,10}"),
         color_mode in proptest::option::of(proptest::sample::select(ColorModeName::ALL.to_vec())),
@@ -737,6 +796,7 @@ prop_compose! {
             Projection::Perspective,
             Projection::Orthographic,
         ])),
+        grid in arb_grid(),
         point_budget in proptest::option::of(ranges::POINT_BUDGET),
         spacing_px in proptest::option::of(in_range(ranges::SPACING_PX)),
         match_view in proptest::option::of(any::<bool>()),
@@ -761,6 +821,7 @@ prop_compose! {
                 edl: EdlConfig { enabled, strength, radius },
                 difference,
                 projection,
+                grid,
             },
             performance: PerformanceConfig { point_budget, spacing_px },
             export: ExportConfig { match_view, width, height },

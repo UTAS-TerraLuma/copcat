@@ -18,6 +18,7 @@ use crate::cloud::{CloudInfo, CloudSlot, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
 use crate::dimensions::{self, DimensionSamples, ScalarDimension};
 use crate::format::{file_name, format_count};
+use crate::grid::{self, GridStyle};
 use crate::heights::{HeightKind, HeightSettings, HeightSource, SourceSetting};
 use crate::loader::{Event, Loader, OpenedCloud};
 use crate::lod::{self, LodSettings, Octree};
@@ -163,6 +164,21 @@ pub struct StyleArgs {
     /// finer than 2 × --min-point-size / --fill.
     #[arg(long, value_name = "PIXELS", default_value_t = LodSettings::default().target_spacing_px)]
     pub target_spacing: f32,
+    /// In an orthographic view, draw a grid behind the points, as the
+    /// viewer does: light lines every --grid-minor metres and slightly
+    /// stronger ones every --grid-major metres, on whole multiples of those
+    /// in the file's coordinates. Facing the camera in a level or top view,
+    /// flat at the target's height in a tilted one. Lines too close together
+    /// to see fade out.
+    #[arg(long)]
+    pub grid: bool,
+    #[arg(long, value_name = "METRES", default_value_t = grid::DEFAULT_MINOR)]
+    pub grid_minor: f32,
+    #[arg(long, value_name = "METRES", default_value_t = grid::DEFAULT_MAJOR)]
+    pub grid_major: f32,
+    /// How strongly the grid's lines are drawn: 1 is the viewer's default.
+    #[arg(long, default_value_t = grid::DEFAULT_STRENGTH)]
+    pub grid_strength: f32,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -326,13 +342,15 @@ impl StyleArgs {
 
     /// The point style for clouds coloured `color`, drawn at `height`, by
     /// `dimension` if given. `comparing` says whether there are two clouds
-    /// to colour by difference.
+    /// to colour by difference. `origin` is the first cloud's, which the
+    /// grid's lines are placed in the coordinates of.
     fn point_style(
         &self,
         color: PerCloud<PointColor>,
         height: PerCloud<HeightKind>,
         comparing: bool,
         dimension: Option<DimensionStyle>,
+        origin: [f64; 3],
     ) -> PointStyle {
         // The same as the viewer's default theme, so a copied command
         // renders what was on screen.
@@ -357,6 +375,17 @@ impl StyleArgs {
             }),
             classes: self.classes(),
             dimension,
+            grid: self.grid.then(|| {
+                let [minor_color, major_color] = theme.grid_colors();
+                GridStyle {
+                    minor: self.grid_minor,
+                    major: self.grid_major,
+                    minor_color,
+                    major_color,
+                    strength: self.grid_strength,
+                    origin,
+                }
+            }),
         }
     }
 
@@ -462,6 +491,13 @@ impl RenderArgs {
             "--point-budget {} --target-spacing {:.2}",
             style.point_budget, style.target_spacing
         ));
+        if style.grid {
+            // Spacings as briefly as they read back: 0.25, not 0.250.
+            parts.push(format!(
+                "--grid --grid-minor {} --grid-major {} --grid-strength {:.2}",
+                style.grid_minor, style.grid_major, style.grid_strength
+            ));
+        }
         parts.join(" ")
     }
 }
@@ -508,6 +544,15 @@ impl RenderArgs {
         if self.style.color == ColorArg::Difference && self.compare.is_none() {
             return Err(
                 "--color difference needs a second cloud to compare with: add --compare <SOURCE>"
+                    .to_owned(),
+            );
+        }
+        let style = &self.style;
+        if style.grid
+            && !(style.grid_minor > 0.0 && style.grid_major > 0.0 && style.grid_strength >= 0.0)
+        {
+            return Err(
+                "--grid-minor and --grid-major must be more than 0, and --grid-strength 0 or more"
                     .to_owned(),
             );
         }
@@ -637,6 +682,7 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
         },
         b.is_some(),
         dimension,
+        a.info.origin,
     );
     // Everything's loaded, so the loader threads can stop.
     drop((a, b));
@@ -922,6 +968,10 @@ mod tests {
                 edl_radius: 1.4,
                 point_budget: 1_000_000,
                 target_spacing: 1.5,
+                grid: true,
+                grid_minor: 0.25,
+                grid_major: 5.0,
+                grid_strength: 1.5,
             },
             heights: HeightSettings {
                 elevation: SourceSetting::From(HeightSource::Extra("Z orig".to_owned())),
@@ -966,6 +1016,57 @@ mod tests {
         );
         assert_eq!(parsed.style.lod(), args.style.lod());
         assert_eq!(parsed.heights, args.heights);
+        assert!(parsed.style.grid);
+        assert_eq!(
+            (
+                parsed.style.grid_minor,
+                parsed.style.grid_major,
+                parsed.style.grid_strength
+            ),
+            (0.25, 5.0, 1.5)
+        );
+    }
+
+    #[test]
+    fn the_grid_should_be_off_unless_asked_for() {
+        let style = parse(&[]);
+        assert!(!style.grid);
+        let colors = PerCloud::both(PointColor::Height);
+        let heights = PerCloud::both(HeightKind::Elevation);
+        assert_eq!(
+            style
+                .point_style(colors, heights, false, None, [0.0; 3])
+                .grid,
+            None
+        );
+        let argv = ["copcat", "in.copc.laz", "-o", "out.png"];
+        let line = Cli::try_parse_from(argv).unwrap().render.command_line();
+        assert!(!line.contains("--grid"), "{line}");
+
+        let origin = [500_000.0, 5_400_000.0, 100.0];
+        let on = parse(&["--grid", "--grid-major", "20"]);
+        let grid = on
+            .point_style(colors, heights, false, None, origin)
+            .grid
+            .expect("a grid");
+        assert_eq!((grid.minor, grid.major, grid.strength), (1.0, 20.0, 1.0));
+        assert_eq!(grid.origin, origin);
+        assert_eq!(
+            [grid.minor_color, grid.major_color],
+            Theme::default().grid_colors()
+        );
+    }
+
+    #[test]
+    fn grid_spacings_should_be_positive() {
+        let argv = ["copcat", "in.copc.laz", "-o", "out.png", "--grid"];
+        let mut args = Cli::try_parse_from(argv).unwrap().render;
+        assert_eq!(args.check(), Ok(()));
+        args.style.grid_minor = 0.0;
+        assert!(args.check().unwrap_err().contains("--grid-minor"));
+        // Without --grid they aren't used.
+        args.style.grid = false;
+        assert_eq!(args.check(), Ok(()));
     }
 
     fn parse(flags: &[&str]) -> StyleArgs {
@@ -1030,7 +1131,9 @@ mod tests {
         let style = parse(&["--color", "difference", "--difference-tolerance", "3"]);
         let colors = PerCloud::both(PointColor::Height);
         let heights = PerCloud::both(HeightKind::Elevation);
-        let comparing = style.point_style(colors, heights, true, None).difference;
+        let comparing = style
+            .point_style(colors, heights, true, None, [0.0; 3])
+            .difference;
         assert_eq!(
             comparing.map(|difference| difference.tolerance_px),
             Some(3.0)
@@ -1040,12 +1143,16 @@ mod tests {
             None
         );
         assert_eq!(
-            style.point_style(colors, heights, false, None).difference,
+            style
+                .point_style(colors, heights, false, None, [0.0; 3])
+                .difference,
             None
         );
         let height = parse(&["--color", "height"]);
         assert_eq!(
-            height.point_style(colors, heights, true, None).difference,
+            height
+                .point_style(colors, heights, true, None, [0.0; 3])
+                .difference,
             None
         );
     }
@@ -1064,12 +1171,15 @@ mod tests {
         ]);
         assert_eq!(class.hide_class, [2, 7, 18]);
         assert_eq!(
-            class.point_style(colors, heights, false, None).classes,
+            class
+                .point_style(colors, heights, false, None, [0.0; 3])
+                .classes,
             ClassMask::hiding([2, 7, 18])
         );
         let rgb = parse(&["--color", "rgb", "--hide-class", "2"]);
         assert_eq!(
-            rgb.point_style(colors, heights, false, None).classes,
+            rgb.point_style(colors, heights, false, None, [0.0; 3])
+                .classes,
             ClassMask::ALL
         );
     }

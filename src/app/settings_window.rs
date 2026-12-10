@@ -13,7 +13,8 @@ use crate::theme::THEMES;
 use super::ViewerApp;
 use super::commands::{Command, SettingsCommand};
 use super::panels::{
-    CloudFacts, Fold, choice_combo, folding_section, prop_row, rendering_ui, save_defaults_button,
+    CloudFacts, Fold, choice_combo, folding_section, grid_ui, prop_row, rendering_ui,
+    save_defaults_button,
 };
 
 /// How wide the window starts, in points: as wide as the panel's default.
@@ -80,6 +81,11 @@ impl ViewerApp {
                                 theme.difference_colors(),
                                 commands,
                             );
+                            // Under its own small heading, as the panel has
+                            // it under Projection.
+                            ui.separator();
+                            ui.label(egui::RichText::new("Orthographic views").weak());
+                            grid_ui(ui, &mut view.grid, commands);
                             ui.separator();
                             save_defaults_button(ui, false, user_file.as_deref(), commands);
                         });

@@ -75,6 +75,11 @@ pub mod ranges {
     /// An image side in pixels. The viewer clamps further to what the GPU
     /// can draw.
     pub const EXPORT_SIDE: RangeInclusive<u32> = 1..=16_384;
+    /// The grid in orthographic views: metres between lines, light or
+    /// strong.
+    pub const GRID_SPACING: RangeInclusive<f32> = 0.01..=10_000.0;
+    /// The grid's strength, multiplying its lines' opacity.
+    pub const GRID_STRENGTH: RangeInclusive<f32> = 0.1..=4.0;
 }
 
 /// What the settings files say, merged. `None` and empty mean "not set":
@@ -109,6 +114,18 @@ pub struct DisplayConfig {
     pub edl: EdlConfig,
     pub difference: DifferenceConfig,
     pub projection: Option<Projection>,
+    pub grid: GridConfig,
+}
+
+/// The grid behind the points in orthographic views.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridConfig {
+    pub enabled: Option<bool>,
+    /// Metres between the light lines.
+    pub minor: Option<f32>,
+    /// Metres between the stronger lines.
+    pub major: Option<f32>,
+    pub strength: Option<f32>,
 }
 
 /// The Difference colouring's tolerances.
@@ -289,6 +306,12 @@ impl Config {
                         .or(self.display.difference.depth_tolerance),
                 },
                 projection: over.display.projection.or(self.display.projection),
+                grid: GridConfig {
+                    enabled: over.display.grid.enabled.or(self.display.grid.enabled),
+                    minor: over.display.grid.minor.or(self.display.grid.minor),
+                    major: over.display.grid.major.or(self.display.grid.major),
+                    strength: over.display.grid.strength.or(self.display.grid.strength),
+                },
             },
             performance: PerformanceConfig {
                 point_budget: over

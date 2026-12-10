@@ -92,6 +92,7 @@ impl Reader<'_> {
                 "edl",
                 "difference",
                 "projection",
+                "grid",
             ],
         ) {
             let path = "display";
@@ -156,6 +157,19 @@ impl Reader<'_> {
                 config.depth_enabled = self.bool(difference, path, "depthEnabled");
                 config.depth_tolerance =
                     self.f32_in(difference, path, "depthTolerance", ranges::DIFFERENCE_DEPTH);
+            }
+            if let Some(grid) = self.child(
+                display,
+                path,
+                "grid",
+                &["enabled", "minor", "major", "strength"],
+            ) {
+                let path = "display.grid";
+                let config = &mut config.display.grid;
+                config.enabled = self.bool(grid, path, "enabled");
+                config.minor = self.f32_in(grid, path, "minor", ranges::GRID_SPACING);
+                config.major = self.f32_in(grid, path, "major", ranges::GRID_SPACING);
+                config.strength = self.f32_in(grid, path, "strength", ranges::GRID_STRENGTH);
             }
         }
         if let Some(performance) = self.child(top, "", "performance", &["pointBudget", "spacingPx"])
@@ -501,6 +515,11 @@ pub(super) fn to_json(config: &Config) -> Value {
         "depthTolerance",
         display.difference.depth_tolerance.map(f32_json),
     );
+    let mut grid = Map::new();
+    put(&mut grid, "enabled", display.grid.enabled.map(Value::from));
+    put(&mut grid, "minor", display.grid.minor.map(f32_json));
+    put(&mut grid, "major", display.grid.major.map(f32_json));
+    put(&mut grid, "strength", display.grid.strength.map(f32_json));
     let mut display_json = Map::new();
     put(
         &mut display_json,
@@ -537,6 +556,7 @@ pub(super) fn to_json(config: &Config) -> Value {
             .projection
             .map(|projection| Value::from(projection_name(projection))),
     );
+    put_object(&mut display_json, "grid", grid);
     put_object(&mut top, "display", display_json);
 
     let mut performance = Map::new();

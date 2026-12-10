@@ -7,6 +7,7 @@
 
 use crate::classification::ClassMask;
 use crate::dimensions::ScalarDimension;
+use crate::grid;
 pub(crate) use crate::lod::LodSettings;
 use crate::renderer::AdaptiveSize;
 pub(crate) use crate::renderer::EdlSettings;
@@ -51,6 +52,8 @@ pub(crate) struct ViewSettings {
     pub(crate) edl_enabled: bool,
     pub(crate) edl: EdlSettings,
     pub(crate) lod: LodSettings,
+    /// The grid behind the points in orthographic views.
+    pub(crate) grid: GridSettings,
 }
 
 impl Default for ViewSettings {
@@ -67,6 +70,31 @@ impl Default for ViewSettings {
             edl_enabled: true,
             edl: EdlSettings::default(),
             lod: LodSettings::default(),
+            grid: GridSettings::default(),
+        }
+    }
+}
+
+/// The grid drawn behind the points in orthographic views, as a scale
+/// reference (see [`crate::grid`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GridSettings {
+    pub(crate) enabled: bool,
+    /// Metres between the light lines.
+    pub(crate) minor: f32,
+    /// Metres between the slightly stronger lines.
+    pub(crate) major: f32,
+    /// Multiplies how strongly both are drawn.
+    pub(crate) strength: f32,
+}
+
+impl Default for GridSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            minor: grid::DEFAULT_MINOR,
+            major: grid::DEFAULT_MAJOR,
+            strength: grid::DEFAULT_STRENGTH,
         }
     }
 }
@@ -313,6 +341,19 @@ mod tests {
             assert_eq!(view.class_filter(), expected, "{mode:?}");
         }
         assert_eq!(view.shown_classes, ClassMask::hiding([2]), "kept");
+    }
+
+    #[test]
+    fn default_grid_should_be_on_with_metre_and_ten_metre_lines() {
+        assert_eq!(
+            Settings::default().view.grid,
+            GridSettings {
+                enabled: true,
+                minor: 1.0,
+                major: 10.0,
+                strength: 1.0,
+            }
+        );
     }
 
     #[test]
