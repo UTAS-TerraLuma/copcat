@@ -12,10 +12,11 @@ use crate::theme::Theme;
 use super::camera_input::camera_controls;
 use super::commands::Command;
 use super::hover;
-use super::scene::{Scene, ViewArea, show_gizmo};
+use super::measure_tool::MeasureTool;
+use super::scene::{Scene, ViewArea, measure_view, show_gizmo};
 use super::session::Views;
 use super::survey_overlay;
-use super::tool_strip::{Icon, icon_button};
+use super::tool_strip::{Icon, StripTools, icon_button, tool_strip};
 
 /// Subcloud mode's state, which lasts while the cloud is open.
 pub(crate) struct SubcloudMode {
@@ -232,11 +233,14 @@ impl SubcloudMode {
         ui: &mut egui::Ui,
         scene: &mut Scene<'_>,
         map_frame: Option<MapFrame>,
+        measure: &mut MeasureTool,
+        commands: &mut Vec<Command>,
     ) {
         let area = ViewArea::allocate(ui);
         let picked = scene.viewports.main.pick();
         let input = camera_controls(ui, &area.response, &mut self.camera, true, picked);
-        if input.reset {
+        // While measuring, a double-click finishes a measurement.
+        if input.reset && !measure.is_on() {
             self.reframe = Some(Reframe::Aim);
         }
         if input.pinch_px != 0.0 {
@@ -266,6 +270,9 @@ impl SubcloudMode {
         }
         show_gizmo(ui, area.rect, &mut self.camera, scene);
         hover::request_pick(ui, &area, &mut scene.viewports.main);
+        let origin = scene.clouds.as_ref().a.info.origin;
+        measure.interact(ui, &measure_view(&area, &self.camera, scene, origin));
+        let measuring = measure.is_on();
 
         let view = lod::View::new(&self.camera, area.size_px).clipped_to(footprint);
         let map_view = map_frame
@@ -280,8 +287,17 @@ impl SubcloudMode {
         scene.clouds.update(scene.renderer, views, &lod);
         let texture_id = scene.render_main(&area, &self.camera, Some(footprint));
         area.paint(ui, texture_id, scene.image_aspect, scene.theme);
-        let on_marker = survey_overlay::show(ui, &area, &self.camera, scene, Some(footprint), true);
-        hover::show_card(ui, &area, &self.camera, scene, on_marker);
+        let on_marker =
+            survey_overlay::show(ui, &area, &self.camera, scene, Some(footprint), !measuring);
+        let view = measure_view(&area, &self.camera, scene, origin);
+        measure.paint(ui, &view, scene.theme);
+        let tools = StripTools {
+            subcloud_tools: false,
+            picked: None,
+            measuring,
+        };
+        tool_strip(ui, scene.theme, area.rect, tools, commands);
+        hover::show_card(ui, &area, &self.camera, scene, on_marker || measuring);
 
         if let Some(frame) = map_frame {
             let texture_id =

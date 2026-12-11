@@ -22,6 +22,7 @@ use super::camera_input::camera_controls;
 use super::clouds::{Clouds, CloudsMut};
 use super::commands::Command;
 use super::hover;
+use super::measure_tool::{MeasureTool, MeasureView};
 use super::session::Views;
 use super::settings::{
     DiagnosticsSettings, GridSettings, MapStyleSettings, PointSizeMode, ViewSettings,
@@ -29,7 +30,7 @@ use super::settings::{
 use super::subcloud_tool::SubcloudTool;
 use super::survey::Survey;
 use super::survey_overlay;
-use super::tool_strip::tool_strip;
+use super::tool_strip::{StripTools, tool_strip};
 
 /// Gap between the 3D view's edges and the gizmo, in logical pixels.
 const OVERLAY_MARGIN: f32 = 10.0;
@@ -342,6 +343,7 @@ pub(crate) fn explore_view(
     scene: &mut Scene<'_>,
     camera: &mut OrbitCamera,
     tool: &mut SubcloudTool,
+    measure: &mut MeasureTool,
     commands: &mut Vec<Command>,
 ) -> Option<Subcloud> {
     let area = ViewArea::allocate(ui);
@@ -349,7 +351,8 @@ pub(crate) fn explore_view(
     let drawn = tool.interact(ui, &area, camera, scene.clouds.as_ref().ground());
     let picked = scene.viewports.main.pick();
     let input = camera_controls(ui, &area.response, camera, !drawing, picked);
-    if input.reset {
+    // While measuring, a double-click finishes a measurement.
+    if input.reset && !measure.is_on() {
         let (min, max) = scene.clouds.as_ref().bounds();
         camera.frame_bounds(min, max);
     }
@@ -361,6 +364,9 @@ pub(crate) fn explore_view(
     }
     show_gizmo(ui, area.rect, camera, scene);
     hover::request_pick(ui, &area, &mut scene.viewports.main);
+    let origin = scene.clouds.as_ref().a.info.origin;
+    measure.interact(ui, &measure_view(&area, camera, scene, origin));
+    let measuring = measure.is_on();
 
     let view = lod::View::new(camera, area.size_px);
     let views = Views {
@@ -372,12 +378,34 @@ pub(crate) fn explore_view(
     scene.clouds.update(scene.renderer, views, &lod);
     let texture_id = scene.render_main(&area, camera, None);
     area.paint(ui, texture_id, scene.image_aspect, scene.theme);
-    let on_marker = survey_overlay::show(ui, &area, camera, scene, None, !drawing);
+    let on_marker = survey_overlay::show(ui, &area, camera, scene, None, !drawing && !measuring);
     tool.paint(ui, &area, camera, scene.theme);
-    tool_strip(ui, scene.theme, area.rect, tool.picked(), commands);
-    // Not while drawing a subcloud, whose tool shows where the pointer is.
-    hover::show_card(ui, &area, camera, scene, on_marker || drawing);
+    measure.paint(ui, &measure_view(&area, camera, scene, origin), scene.theme);
+    let tools = StripTools {
+        subcloud_tools: true,
+        picked: tool.picked(),
+        measuring,
+    };
+    tool_strip(ui, scene.theme, area.rect, tools, commands);
+    // Not while drawing a subcloud or measuring, whose tools show where the
+    // pointer is.
+    hover::show_card(ui, &area, camera, scene, on_marker || drawing || measuring);
     drawn
+}
+
+/// What the measure tool needs of the 3D view in `area`, seen by `camera`.
+pub(crate) fn measure_view<'a>(
+    area: &'a ViewArea,
+    camera: &'a OrbitCamera,
+    scene: &'a Scene<'_>,
+    origin: [f64; 3],
+) -> MeasureView<'a> {
+    MeasureView {
+        area,
+        camera,
+        viewport: &scene.viewports.main,
+        origin,
+    }
 }
 
 pub(crate) fn show_gizmo(

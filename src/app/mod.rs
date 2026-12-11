@@ -15,12 +15,13 @@
 //!   under the pointer; [`hover`], picking that point and its hover card.
 //! - [`subcloud_mode`]: Subcloud mode's map panel and 3D view.
 //! - [`subcloud_tool`]: drawing a subcloud on the explore view.
+//! - [`measure_tool`]: measuring distances and heights over either mode's
+//!   3D view, and the Measurements section.
 //! - [`export_ui`]: the Save image section and its job.
 //! - [`open_ui`]: the menu bar (File, Open and View), and opening a file.
 //! - [`settings_window`]: the Settings window: the theme, the default
 //!   rendering settings and the settings files.
-//! - [`tool_strip`]: the subcloud tools floating over the explore view, and
-//!   icon buttons.
+//! - [`tool_strip`]: the tools floating over the 3D view, and icon buttons.
 //! - [`connectors`]: data sources (STAC catalogs) to browse to
 //!   clouds in, and [`feed`], their listings fetched in the background.
 //! - [`palette`]: the command palette (Ctrl+P) and quick open (Ctrl+O).
@@ -40,6 +41,7 @@ mod export_ui;
 mod feed;
 mod hover;
 mod layers;
+mod measure_tool;
 mod open_ui;
 mod palette;
 mod panels;
@@ -78,6 +80,7 @@ use commands::{Command, Keymap};
 use connectors::ConnectorHub;
 use export_ui::{ExportContext, ExportJob, ImageExport, export_ui};
 use layers::{CloudState, Layers};
+use measure_tool::{MeasureTool, measurements_ui};
 use palette::{Palette, PaletteMode};
 use panels::{
     CloudFacts, FILTERS_HINT, Fold, HeightsAction, LayersView, cloud_summary, diagnostics_ui,
@@ -107,6 +110,8 @@ pub struct ViewerApp {
     subcloud: Option<SubcloudMode>,
     /// The subcloud tool picked in Explore mode, if any.
     tool: SubcloudTool,
+    /// The measure tool, and the measurements made, in either mode.
+    measure: MeasureTool,
     export: ImageExport,
     /// Where the heights of clouds opened from now on are read from: as the
     /// command line said, or as the last Reload in the Z position section.
@@ -206,6 +211,7 @@ impl ViewerApp {
             mode: Mode::Explore,
             subcloud: None,
             tool: SubcloudTool::default(),
+            measure: MeasureTool::default(),
             camera: OrbitCamera::default(),
             settings: Settings::default(),
             export: ImageExport::default(),
@@ -372,6 +378,9 @@ impl ViewerApp {
             Command::SetMode(Mode::Subcloud) => is_open && self.subcloud.is_some(),
             Command::CancelSubcloudTool => self.tool.is_active(),
             Command::CloseSubcloud => self.subcloud.is_some(),
+            // On, it can always be put down.
+            Command::MeasureTool => is_open || self.measure.is_on(),
+            Command::ClearMeasurements => !self.measure.measurements.is_empty(),
             Command::SetMode(Mode::Explore)
             | Command::SubcloudTool(_)
             | Command::SetView(_)
@@ -445,7 +454,18 @@ impl ViewerApp {
                     .as_ref()
                     .map_or(subcloud::DEFAULT_WIDTH, |mode| mode.subcloud.line.width);
                 self.tool.pick(shape, line_width);
+                self.measure.stop();
             }
+            Command::MeasureTool => {
+                if self.measure.is_on() {
+                    self.measure.stop();
+                } else {
+                    // A click can't both measure and draw.
+                    self.tool.cancel();
+                    self.measure.start();
+                }
+            }
+            Command::ClearMeasurements => self.measure.clear(),
             Command::CancelSubcloudTool => self.tool.cancel(),
             Command::CloseSubcloud => {
                 // The explore camera was left where it was.
@@ -551,6 +571,7 @@ impl ViewerApp {
         let dimension = &self.dimension;
         let settings = &mut self.settings;
         let commands = &mut self.pending;
+        let measure = &mut self.measure;
         let keymap = &self.keymap;
         let user_file = self.user_config.user_file_name();
         let mut heights_action = None;
@@ -599,6 +620,12 @@ impl ViewerApp {
                         folding_section(ui, theme, projection, |ui| {
                             view_ui(ui, camera, &mut settings.view.grid, commands);
                         });
+                        if !measure.measurements.listed().is_empty() {
+                            let fold = Fold::new("measurements", "Measurements").default_open(true);
+                            folding_section(ui, theme, fold, |ui| {
+                                measurements_ui(ui, theme, measure, commands);
+                            });
+                        }
                         let z_position = Fold::new("z_position", "Z position");
                         heights_action = folding_section(ui, theme, z_position, |ui| {
                             heights_ui(ui, session, &mut self.heights_draft, applied_heights)
@@ -755,7 +782,13 @@ impl eframe::App for ViewerApp {
                     };
                     match (self.mode, &mut self.subcloud) {
                         (Mode::Subcloud, Some(subcloud_mode)) => {
-                            subcloud_mode.view(ui, &mut scene, map_frame);
+                            subcloud_mode.view(
+                                ui,
+                                &mut scene,
+                                map_frame,
+                                &mut self.measure,
+                                &mut self.pending,
+                            );
                         }
                         _ => {
                             drawn = explore_view(
@@ -763,6 +796,7 @@ impl eframe::App for ViewerApp {
                                 &mut scene,
                                 &mut self.camera,
                                 &mut self.tool,
+                                &mut self.measure,
                                 &mut self.pending,
                             );
                         }

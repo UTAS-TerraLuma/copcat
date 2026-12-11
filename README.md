@@ -347,6 +347,48 @@ drawn. Saved images include it. `copcat render` draws it only with `--grid`
 **Copy as command** adds when the grid is on. The small overview map in Subcloud
 mode has none.
 
+## Measuring
+
+The ruler at the foot of the tools' strip, over the top left of the 3D view in either
+mode (or **M**, or **Measure distances and heights** in the command palette), picks
+up the measure tool. Click to place a point and click again to place the next: a line
+joins them, labelled with its length. Further clicks carry on the line, each segment
+labelled with its own length and the length so far. Double-click or press Enter to
+finish a measurement; the next click starts a new one. Backspace takes back the last
+point. Esc, or the ruler or M again, puts the tool down. Dragging still orbits, pans
+and zooms while measuring: only a click that doesn't move places a point.
+
+A click lands on the point under the pointer, as for the hover card, and a ring shows
+which one before you click. Where there's no point under the pointer, in an
+orthographic view the click lands on the plane facing you through the last point
+placed (or through the middle of the view, for the first), so you can measure across
+empty space, such as the gap between two trees in a transect seen side-on. In
+perspective a click there places nothing, and the readout says there's no point. So
+in perspective you measure between points; in orthographic, anywhere.
+
+Each segment measures three things, in metres: its length, how far it runs across the
+ground (its length seen from above) and how far it rises (ΔZ, negative going down),
+to the millimetre below 10 m and to the centimetre above. In a level orthographic
+view, such as the side view of a line subcloud, these are the width and height you
+see on screen. Hold Shift while placing a point to make the segment level or plumb,
+whichever it's nearer, to measure just a width or just a height. While measuring, a
+readout beside the pointer (in place of the hover card) gives the length, the
+distance across, ΔZ and the slope of the segment being drawn, or of a segment under
+the pointer.
+
+Measurements are listed under **Measurements** in the Point cloud window, each with
+its length and what it measures. **Copy** puts one on the clipboard as tab-separated
+text, ready to paste into a spreadsheet: a row per segment with its ends' coordinates
+in the file's coordinate system, at full precision, and its length, distance across,
+ΔZ and slope. The X deletes one, and **Clear all** (or **Clear measurements** in the
+command palette) deletes them all. Measurements are kept in the file's coordinates,
+so they stay where they were measured as the camera moves, between Explore and
+Subcloud mode and when another cloud of the same place is shown, until you clear
+them or close the viewer. They're drawn over the points, so the cloud never hides
+them, and saved images and `copcat render` leave them out, as they do survey points.
+Like survey points they're drawn at the file's Z, so when the cloud is drawn at
+height above ground they float above it.
+
 ## Survey points
 
 Known points, such as GNSS rover shots or ground control, can be drawn over the cloud
@@ -500,6 +542,8 @@ the subcloud tools and the views from each side). The commands are:
 | `view.toggle_projection` | Toggle perspective / orthographic | 5 |
 | `view.reset` | Reset view | |
 | `view.toggle_hover_info` | Toggle point info on hover | |
+| `measure.tool` | Measure distances and heights (the measure tool, on or off) | M; Esc puts it down |
+| `measure.clear` | Clear measurements | |
 | `view.retry_failed_nodes` | Retry failed nodes | |
 | `view.toggle_diagnostics` | Toggle diagnostics | Ctrl+Shift+D |
 | `display.toggle_edl` | Toggle eye-dome lighting | |
