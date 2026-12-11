@@ -59,6 +59,9 @@ pub(crate) struct ViewSettings {
     pub(crate) lod: LodSettings,
     /// The grid behind the points in orthographic views.
     pub(crate) grid: GridSettings,
+    /// Show a card of the point under the pointer in the 3D view. For this
+    /// session only.
+    pub(crate) hover_info: bool,
 }
 
 impl Default for ViewSettings {
@@ -77,6 +80,7 @@ impl Default for ViewSettings {
             edl: EdlSettings::default(),
             lod: LodSettings::default(),
             grid: GridSettings::default(),
+            hover_info: true,
         }
     }
 }

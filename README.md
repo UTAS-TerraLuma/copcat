@@ -92,6 +92,32 @@ Two keyboard shortcuts get you everywhere else:
 In either, Up and Down move through the list, Enter chooses, and Esc goes back a level
 or closes. See [docs/commands.md](docs/commands.md) for every command.
 
+## Moving around
+
+Drag to orbit, right-drag (or middle-drag) to pan, scroll to zoom, and double-click to
+go back to the whole cloud. All three work about the point under the pointer: a drag
+orbits about the point you started it on, which stays where it is on screen, scrolling
+zooms towards the point under the pointer, and panning keeps the point you grabbed
+under the pointer however near or far it is. Where there's no point under the pointer
+(the background, or before the viewer has found it), they use the spot under the pointer
+as deep as the last point used. So you can zoom in close to one corner of a cloud and
+orbit there without it swinging away. In an orthographic view the grid then lies at the
+height of the point you orbit around. The views from each side (7, 1, 3 and Ctrl) and
+the gizmo still turn about the middle of the screen.
+
+## Point info on hover
+
+Resting the pointer on a point in the 3D view shows a card of what's known about it:
+its class (name and number), its easting, northing and height in the file's
+coordinates, its height above ground if the file has one, its RGB, the value of the
+dimension it was loaded with if you're colouring by one, and which cloud it's in when
+comparing. It's the point you see there: hidden classes, filtered out points and
+hidden clouds don't count, and a big point counts anywhere on its disc. Between small
+points it's the nearest one seen, up to 4 pixels away. A survey point's
+marker under the pointer shows its own card instead. Only what's already loaded is
+shown, so nothing more is read from the file. **Toggle point info on hover** in the
+command palette turns the cards off, or on again, until the viewer closes.
+
 ## Colouring by classification
 
 **Colour: Class** under **Rendering** colours each point by its LAS class, and lists
@@ -432,6 +458,7 @@ the subcloud tools and the views from each side). The commands are:
 | `view.perspective`, `view.orthographic` | Set the projection | |
 | `view.toggle_projection` | Toggle perspective / orthographic | 5 |
 | `view.reset` | Reset view | |
+| `view.toggle_hover_info` | Toggle point info on hover | |
 | `view.retry_failed_nodes` | Retry failed nodes | |
 | `view.toggle_diagnostics` | Toggle diagnostics | Ctrl+Shift+D |
 | `display.toggle_edl` | Toggle eye-dome lighting | |

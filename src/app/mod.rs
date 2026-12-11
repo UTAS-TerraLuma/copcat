@@ -8,7 +8,8 @@
 //! - [`session`]: an open cloud, its loader and per-frame LOD.
 //! - [`clouds`]: the primary cloud and the one compared with it, together.
 //! - [`scene`]: drawing the 3D views, Explore mode's included.
-//! - [`camera_input`]: mouse control of a 3D view's camera.
+//! - [`camera_input`]: mouse control of a 3D view's camera, about the point
+//!   under the pointer; [`hover`], picking that point and its hover card.
 //! - [`subcloud_mode`]: Subcloud mode's map panel and 3D view.
 //! - [`subcloud_tool`]: drawing a subcloud on the explore view.
 //! - [`export_ui`]: the Save image section and its job.
@@ -34,6 +35,7 @@ mod commands;
 mod connectors;
 mod export_ui;
 mod feed;
+mod hover;
 mod open_ui;
 mod palette;
 mod panels;
@@ -574,6 +576,7 @@ impl ViewerApp {
             // cloud open.
             | Command::ToggleEdl
             | Command::ToggleGrid
+            | Command::ToggleHoverInfo
             | Command::SetColorMode(_)
             // Survey points are kept in the file's coordinates, so can be
             // added before a cloud is open.
@@ -681,6 +684,10 @@ impl ViewerApp {
             Command::ToggleGrid => {
                 let grid = &mut self.settings.view.grid;
                 grid.enabled = !grid.enabled;
+            }
+            Command::ToggleHoverInfo => {
+                let view = &mut self.settings.view;
+                view.hover_info = !view.hover_info;
             }
             Command::SetColorMode(mode) => self.settings.view.color_mode = mode,
             Command::ClearFilters => self.settings.view.filters.clear(),

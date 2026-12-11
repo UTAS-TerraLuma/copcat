@@ -65,6 +65,8 @@ pub(crate) enum Command {
     ToggleEdl,
     /// Turn the grid behind the points in orthographic views on or off.
     ToggleGrid,
+    /// Turn the card of the point under the pointer on or off.
+    ToggleHoverInfo,
     SetColorMode(ColorMode),
     /// Remove every filter, so all points are drawn again.
     ClearFilters,
@@ -207,6 +209,7 @@ impl Command {
             Self::ResetView,
             Self::ToggleEdl,
             Self::ToggleGrid,
+            Self::ToggleHoverInfo,
         ]);
         commands.extend(ColorMode::ALL.map(Self::SetColorMode));
         commands.extend([
@@ -259,6 +262,7 @@ impl Command {
             Self::ResetView,
             Self::ToggleEdl,
             Self::ToggleGrid,
+            Self::ToggleHoverInfo,
         ];
         commands.extend(ColorMode::ALL.map(Self::SetColorMode));
         commands.extend([
@@ -366,6 +370,9 @@ impl Command {
                 "Toggle grid in orthographic views",
                 None,
             ),
+            Self::ToggleHoverInfo => {
+                info("view.toggle_hover_info", "Toggle point info on hover", None)
+            }
             Self::SetColorMode(ColorMode::Height) => {
                 info("display.color_height", "Colour by height", None)
             }

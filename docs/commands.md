@@ -83,6 +83,7 @@ bound in `keybindings`.
 | Orthographic projection | | `view.orthographic` | yes |
 | Toggle perspective / orthographic | 5 | `view.toggle_projection` | yes |
 | Reset view | | `view.reset` | yes |
+| Toggle point info on hover (the card of the point under the pointer) | | `view.toggle_hover_info` | yes |
 | View from top | 7 | `view.top` | no |
 | View from bottom | Ctrl+7 | `view.bottom` | no |
 | View from front | 1 | `view.front` | no |
