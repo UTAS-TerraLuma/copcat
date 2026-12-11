@@ -42,6 +42,7 @@ use super::panels::{Fold, RasterRow, RasterStatus, folding_section, raster_rows_
 use super::scene::{OVERLAY_MARGIN, ViewArea};
 use super::settings::ViewSettings;
 use super::toasts::Severity;
+use super::transect;
 
 pub(crate) use crate::raster_render::default_sheet_z;
 
@@ -75,6 +76,9 @@ pub(crate) struct RasterOptions {
     pub(crate) height: Option<f64>,
     /// Draw heights flat, coloured by height, rather than as a surface.
     pub(crate) draw_flat: bool,
+    /// Draw heights' profile along a line subcloud: see
+    /// [`super::transect`].
+    pub(crate) profile: bool,
 }
 
 impl Default for RasterOptions {
@@ -84,6 +88,7 @@ impl Default for RasterOptions {
             opacity: 1.0,
             height: None,
             draw_flat: false,
+            profile: true,
         }
     }
 }
@@ -158,7 +163,8 @@ pub(crate) fn layer_draws(
             let raster = layer.raster()?;
             let open = raster.open()?;
             let options = raster.options;
-            if !options.shown {
+            // Fully transparent, it would only hide the points behind it.
+            if !options.shown || options.opacity <= 0.0 {
                 return None;
             }
             let flat_z = options
@@ -344,6 +350,7 @@ impl ViewerApp {
         let origin = self.layers.frame().unwrap_or_default();
         let low = self.clouds().map(|clouds| clouds.bounds().0.z);
         let default_height = origin[2] + f64::from(default_sheet_z(low, origin));
+        let profile_colors = transect::profile_colors(self.layers.list());
         self.layers
             .iter()
             .filter_map(|layer| {
@@ -361,6 +368,7 @@ impl ViewerApp {
                     status,
                     options: raster.options,
                     default_height,
+                    profile_color: profile_colors.get(&layer.id).copied(),
                 })
             })
             .collect()
@@ -416,6 +424,34 @@ impl ViewerApp {
             .any(|raster| raster.options.shown);
         for raster in self.layers.rasters_mut() {
             raster.options.shown = !any_shown;
+        }
+    }
+
+    /// Whether any open raster is heights, which can have a profile line.
+    pub(super) fn has_height_rasters(&self) -> bool {
+        self.layers
+            .iter()
+            .filter_map(Layer::open_raster)
+            .any(|open| open.kind == RasterKind::Heights)
+    }
+
+    /// Ticks every height raster's profile line if none is ticked, else
+    /// unticks them all.
+    pub(super) fn toggle_profile_lines(&mut self) {
+        let is_heights = |raster: &RasterLayer| {
+            raster
+                .open()
+                .is_some_and(|open| open.kind == RasterKind::Heights)
+        };
+        let any_on = self
+            .layers
+            .iter()
+            .filter_map(Layer::raster)
+            .any(|raster| is_heights(raster) && raster.options.profile);
+        for raster in self.layers.rasters_mut() {
+            if is_heights(raster) {
+                raster.options.profile = !any_on;
+            }
         }
     }
 

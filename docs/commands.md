@@ -93,6 +93,7 @@ GeoTIFFs and COGs open with the opening commands above, by their `.tif` or
 | Command | Shortcut | Id | In the palette |
 |---|---|---|---|
 | Show or hide rasters (hides them all if any is shown, else shows them all) | | `layers.toggle_rasters` | yes |
+| Show or hide profile lines (unticks every height raster's **Profile line** if any is ticked, else ticks them all) | | `layers.toggle_profile_lines` | yes |
 
 ### View
 

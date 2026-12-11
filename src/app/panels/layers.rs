@@ -13,6 +13,7 @@ use super::widgets::{NumberField, prop_control, prop_row};
 use crate::app::commands::Command;
 use crate::app::rasters::RasterOptions;
 use crate::app::tool_strip::{Icon, icon_button};
+use crate::app::transect;
 
 /// What the Layers section lists.
 pub(crate) struct LayersView<'a> {
@@ -202,6 +203,8 @@ pub(crate) struct RasterRow {
     /// The height it's drawn flat at unless given one, in the file's
     /// coordinates.
     pub(crate) default_height: f64,
+    /// Its profile line's colour, if it's heights.
+    pub(crate) profile_color: Option<egui::Color32>,
 }
 
 /// Where a raster layer is up to.
@@ -278,6 +281,17 @@ fn raster_row(ui: &mut egui::Ui, theme: &Theme, row: &mut RasterRow, commands: &
                             "Draw the heights flat, coloured by height, rather than as a surface \
                          at them",
                         );
+                });
+                let color = row.profile_color.unwrap_or(egui::Color32::GRAY);
+                prop_control(ui, "profile", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut options.profile, "Profile line")
+                            .on_hover_text(
+                                "In a line subcloud, draw the heights along the line's centre \
+                                 as a line in this colour, over the points",
+                            );
+                        transect::swatch(ui, color, ui.spacing().interact_size.y);
+                    });
                 });
             }
             if !*heights || options.draw_flat {

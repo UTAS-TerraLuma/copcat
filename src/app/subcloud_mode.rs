@@ -16,6 +16,7 @@ use super::scene::{Scene, ViewArea, show_gizmo};
 use super::session::Views;
 use super::survey_overlay;
 use super::tool_strip::{Icon, icon_button};
+use super::transect::TransectProfiles;
 
 /// Subcloud mode's state, which lasts while the cloud is open.
 pub(crate) struct SubcloudMode {
@@ -37,6 +38,8 @@ pub(crate) struct SubcloudMode {
     /// Where the local origin is in the file's coordinates, for showing
     /// where the subcloud is.
     origin: [f64; 3],
+    /// The height rasters' profiles along a line subcloud.
+    pub(crate) profiles: TransectProfiles,
 }
 
 /// Ways to point the subcloud camera at the subcloud.
@@ -65,6 +68,7 @@ impl SubcloudMode {
             followed_centre: subcloud.centre(),
             sweep_step_percent: subcloud::DEFAULT_SWEEP_STEP_PERCENT,
             origin,
+            profiles: TransectProfiles::default(),
         }
     }
 
@@ -234,6 +238,9 @@ impl SubcloudMode {
         map_frame: Option<MapFrame>,
     ) {
         let area = ViewArea::allocate(ui);
+        // Over the survey points, under the gizmo.
+        let profile_painter = ui.painter().with_clip_rect(area.rect);
+        let profile_slot = profile_painter.add(egui::Shape::Noop);
         let picked = scene.viewports.main.pick();
         let input = camera_controls(ui, &area.response, &mut self.camera, true, picked);
         if input.reset {
@@ -281,7 +288,18 @@ impl SubcloudMode {
         let texture_id = scene.render_main(&area, &self.camera, Some(footprint));
         area.paint(ui, texture_id, scene.image_aspect, scene.theme);
         let on_marker = survey_overlay::show(ui, &area, &self.camera, scene, Some(footprint), true);
-        hover::show_card(ui, &area, &self.camera, scene, on_marker);
+        let origin = scene.clouds.as_ref().a.info.origin;
+        self.profiles
+            .update(ui.ctx(), &self.subcloud, origin, scene.clouds.layers);
+        let on_profile = self.profiles.paint(
+            ui,
+            &area,
+            (profile_painter, profile_slot),
+            &self.camera,
+            scene.settings.hover_info && !on_marker,
+            scene.theme,
+        );
+        hover::show_card(ui, &area, &self.camera, scene, on_marker || on_profile);
 
         if let Some(frame) = map_frame {
             let texture_id =
