@@ -32,6 +32,12 @@ pub fn fixture_dims() -> PathBuf {
     data_dir().join("fixture-dims.copc.laz")
 }
 
+/// A dense patch among sparse and lone points, for adaptive point sizes.
+/// See `tests/data/README.md`.
+pub fn fixture_sparse() -> PathBuf {
+    data_dir().join("fixture-sparse.copc.laz")
+}
+
 /// What `tests/data/generate_fixture.py b` put in fixture B: the fixture
 /// without its smallest tree, plus a shed, with the same bounds.
 pub mod expected_b {

@@ -60,6 +60,26 @@ come from their own random numbers, so the points are the fixture's exactly:
 `tests/golden_render.rs` (`top_intensity`, `default_confidence`) and
 `tests/ui_dimension.rs` use it, and the loader's unit tests read its root node.
 
+`fixture-sparse.copc.laz` is a scene for adaptive point sizes, where dense, sparse
+and lone points meet (`python generate_sparse_fixture.py`, PDAL 2.10.2, 50 KB):
+
+- 15,264 points, LAS 1.4 point format 7 (RGB), scale 0.01 m, no CRS
+- A dense patch: a 12 × 12 m grid 0.1 m apart (14,641 points, light brown) at X
+  500020–500032, Y 5400020–5400032, on a gentle slope (Z 100.5–100.8)
+- 400 scattered ground points over 60 × 60 m from (500000, 5400000) on the same
+  slope (dark red), some of them over the patch
+- A 7.8 m pole at (500005, 5400045) and a wire 49.8 m east from its top: lines of
+  points 0.3 m apart (27 grey, class 15; 166 yellow, class 14)
+- 30 lone points in the air over 230 m, 10 to 60 m up (blue, class 1), so the
+  octree's cube is 225 m wide: bounds X 499922.30–500133.63, Y
+  5399919.39–5400144.71, Z 100.04–154.71
+- Classes: 1 unclassified 30; 2 ground 15,041; 14 wire 166; 15 pole 27
+
+PDAL put most of the patch in one level 1 node, measured 0.1 m apart, and the
+scattered, wire and air points with some of the patch in the root, about 3 m apart:
+the root's points over the patch were drawn as bumps on it, and the air points as
+the biggest discs. `tests/golden_render.rs` (`sparse_patch_adaptive`) renders it.
+
 `stac/` holds hand-written STAC catalogs pointing at the fixture, served by
 the test server (`tests/common/server.rs`) for `tests/stac_client.rs` and
 `tests/ui_connectors.rs`:
