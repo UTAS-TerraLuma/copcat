@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
 use copc_streaming::VoxelKey;
-use glam::{Mat4, Vec3, Vec4};
+use glam::{IVec3, Mat4, UVec3, Vec3, Vec4};
 
 use crate::camera::{OrbitCamera, Projection};
 use crate::heights::{HeightKind, PerHeight};
@@ -220,60 +220,467 @@ pub fn octant(key: &VoxelKey) -> usize {
     ((key.x & 1) | (key.y & 1) << 1 | (key.z & 1) << 2) as usize
 }
 
-/// A node being drawn, as [`finest_spacing`] needs it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DrawnNode {
-    pub key: VoxelKey,
-    /// How far apart its points are where it has them, in metres.
+/// How a node's points are spread, for sizing them adaptively. Measured
+/// from the points on the loader thread when the node is decoded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PointSpread {
+    /// How far apart the points are, in metres: see [`node_spacing`].
     pub spacing: f32,
-    /// How far apart its points would be spread over its whole cube: no
-    /// less than `spacing`, and more for a node whose points are bunched
-    /// in one part of it.
-    pub spread_spacing: f32,
+    /// Which cells of the node's cube hold points that aren't [`LONE`]: see
+    /// [`occupancy`].
+    pub occupancy: u64,
+    /// [`LONE`] and [`DENSE`] for each point: see [`neighbour_flags`].
+    pub flags: Vec<u8>,
 }
 
-impl DrawnNode {
-    /// A node with `count` points `spacing` apart, in an octree of `shape`.
-    pub fn new(shape: &OctreeShape, key: VoxelKey, spacing: f32, count: u32) -> Self {
-        let side = 2.0 * shape.halfsize / 2_f32.powi(key.level);
+impl PointSpread {
+    /// Measures `positions`, the points of node `key` in an octree of `shape`.
+    pub fn measure(shape: &OctreeShape, key: &VoxelKey, positions: &[[f32; 3]]) -> Self {
+        let spacing = node_spacing(shape, key, positions);
+        let radii = NeighbourRadii {
+            lone: LONE_RADIUS * spacing,
+            dense: DENSE_RADIUS * shape.node_spacing(key),
+        };
+        let flags = neighbour_flags(positions, radii);
+        // Lone points sample no surface, so add nothing between a parent's
+        // points: only the others count.
+        let surface: Vec<[f32; 3]> = positions
+            .iter()
+            .zip(&flags)
+            .filter(|(_, flags)| *flags & LONE == 0)
+            .map(|(position, _)| *position)
+            .collect();
         Self {
-            key,
             spacing,
-            spread_spacing: spacing.max(side / (count.max(1) as f32).sqrt()),
+            occupancy: occupancy(shape, key, &surface),
+            flags,
         }
     }
 }
 
-/// For each drawn node, the smallest spacing of it and the drawn nodes below
-/// it in each of its octants (see [`octant`]): its own spacing where nothing
-/// finer is drawn there.
+/// How far apart a node's points are, in metres: measured from the points
+/// themselves, or the octree's spacing for the level if there are too few
+/// to measure ([`MIN_MEASURED_POINTS`]) or nothing but lone points.
+///
+/// The octree's spacing is only what the level aims for. Writers put every
+/// point of a sparse area in the lowest node there, which then holds many
+/// more points than its level's spacing says, and in a sparse cloud a level
+/// can hold far fewer.
+pub fn node_spacing(shape: &OctreeShape, key: &VoxelKey, positions: &[[f32; 3]]) -> f32 {
+    let measured = if positions.len() < MIN_MEASURED_POINTS {
+        f32::INFINITY
+    } else {
+        measured_spacing(positions)
+    };
+    if measured.is_finite() {
+        measured
+    } else {
+        shape.node_spacing(key)
+    }
+}
+
+/// The fewest points [`node_spacing`] measures a spacing from. Its voxels
+/// are [`VOXELS_PER_SPACING`] spacings wide, so a surface's voxels hold
+/// about 9 points each: under 32 points is three or four voxels, nearly
+/// all of them only partly covered at the edge of what the points sample,
+/// and each counts as covered all over. Such a node measures several times
+/// too sparse (the fixture's three-point node measured 23 times its
+/// level's spacing), and is better described by its level's.
+pub const MIN_MEASURED_POINTS: usize = 32;
+
+/// Roughly how far apart points are on the surfaces they sample, in metres:
+/// the square root of the surface area per point. Infinite for fewer than
+/// two points, or points all too far apart to sample a surface.
+///
+/// The area is the number of voxels the points touch times a voxel's face,
+/// with voxels a few spacings wide so that every one on a surface holds
+/// points. Counting voxels rather than the bounding box means a canopy over
+/// the ground counts as two surfaces, a wall as its face rather than its
+/// footprint, and a river or a gap between buildings as no surface at all.
+///
+/// A voxel holding a single point isn't counted, nor is its point: a lone
+/// point (an outlier in the air, say) would otherwise add a whole voxel of
+/// surface, and a few of them in a node of sparse points make it measure
+/// several times sparser than its surfaces are. The voxels' size starts
+/// from a guess from the bounding box, which such outliers stretch, so it's
+/// measured again with voxels sized from the first measure, and the smaller
+/// kept: too big voxels only ever count more surface.
+pub fn measured_spacing(positions: &[[f32; 3]]) -> f32 {
+    if positions.len() < 2 {
+        return f32::INFINITY;
+    }
+    let count = positions.len() as f32;
+    let (min, max) = positions.iter().fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(min, max), p| (min.min(Vec3::from(*p)), max.max(Vec3::from(*p))),
+    );
+    // A first guess from the two longest sides of the box, which is right
+    // for one flat surface and too small for several.
+    let mut sides = (max - min).to_array();
+    sides.sort_by(f32::total_cmp);
+    let rough = (sides[1] * sides[2] / count).sqrt();
+    if !(rough > 0.0 && rough.is_finite()) {
+        return rough;
+    }
+    let Some(first) = surface_spacing(positions, min, VOXELS_PER_SPACING * rough) else {
+        return f32::INFINITY;
+    };
+    surface_spacing(positions, min, VOXELS_PER_SPACING * first)
+        .map_or(first, |second| second.min(first))
+}
+
+/// The square root of the area of the `voxel`-wide voxels (from `min`)
+/// holding two or more of `positions`, per point in them. `None` if no
+/// voxel holds two.
+fn surface_spacing(positions: &[[f32; 3]], min: Vec3, voxel: f32) -> Option<f32> {
+    // Voxels as 21 bits an axis in one u64, which sorts much faster than
+    // triples. A cloud more than a million voxels wide shares its last ones.
+    const AXIS: u32 = 1 << 21;
+    let mut voxels: Vec<u64> = positions
+        .iter()
+        .map(|p| {
+            let v = ((Vec3::from(*p) - min) / voxel)
+                .as_uvec3()
+                .min(UVec3::splat(AXIS - 1));
+            (u64::from(v.z) << 42) | (u64::from(v.y) << 21) | u64::from(v.x)
+        })
+        .collect();
+    voxels.sort_unstable();
+    let (mut surface, mut points) = (0_u32, 0_u32);
+    for run in voxels.chunk_by(|a, b| a == b) {
+        if run.len() > 1 {
+            surface += 1;
+            points += run.len() as u32;
+        }
+    }
+    (points > 0).then(|| (surface as f32 * voxel * voxel / points as f32).sqrt())
+}
+
+/// How many first-guess spacings wide [`measured_spacing`]'s voxels are.
+/// Wide enough that a surface sampled several times over (ground under a
+/// canopy, say, where the first guess is too small) still has points in
+/// almost every voxel it crosses, and narrow enough to see holes.
+const VOXELS_PER_SPACING: f32 = 3.0;
+
+/// Cells along each side of a node's cube in [`occupancy`]: 4, so the
+/// 64 cells fit a `u64`, 16 in each of the node's octants.
+pub const OCCUPANCY_CELLS: u32 = 4;
+
+/// Which cells of a 4 × 4 × 4 grid over node `key`'s cube hold any of
+/// `positions`: bit `x + 4 y + 16 z` for the cell `x`, `y`, `z` cells
+/// from the cube's lowest corner. Points just outside the cube (rounding)
+/// count in the cell at its edge.
+///
+/// A parent's points shrink to a child's spacing only in cells the child
+/// has points in (see [`finest_spacing`]), so a child holding a patch in
+/// a corner of its cube doesn't shrink them across the rest of it.
+pub fn occupancy(shape: &OctreeShape, key: &VoxelKey, positions: &[[f32; 3]]) -> u64 {
+    let (min, max) = shape.node_cube(key);
+    let cell = (max - min) / OCCUPANCY_CELLS as f32;
+    let last = (OCCUPANCY_CELLS - 1) as f32;
+    positions.iter().fold(0, |cells, p| {
+        let [x, y, z] = ((Vec3::from(*p) - min) / cell)
+            .floor()
+            .clamp(Vec3::ZERO, Vec3::splat(last))
+            .to_array()
+            .map(|c| c as u32);
+        cells | 1 << (x + OCCUPANCY_CELLS * (y + OCCUPANCY_CELLS * z))
+    })
+}
+
+/// Set in [`PointSpread::flags`] for a point with fewer than
+/// [`LONE_BELOW`] others of its node within [`LONE_RADIUS`] of its node's
+/// spacings: a lone point, with no surface around it to fill.
+pub const LONE: u8 = 1;
+
+/// Set in [`PointSpread::flags`] for a point with at least [`DENSE_FROM`]
+/// others of its node within [`DENSE_RADIUS`] of its level's spacings: its
+/// node holds about as many points around it as its level takes, so the
+/// data there was denser and the nodes below hold the rest of it, between
+/// this node's points. Only such points shrink where nodes below are drawn
+/// (see [`finest_spacing`]).
+///
+/// Writers keep about one point in each cell of a grid their level's
+/// spacing wide (PDAL's cells are 1.16 spacings), and send the rest down.
+/// Where the data is denser than that grid, a point has about 9 others
+/// within 2 spacings. Where it's sparser, every point there is in this
+/// node and the nodes below add nothing near it, though they may hold
+/// other things (a tree) in the same part of the cube: the fixture's ground,
+/// 1.25 m apart in a root 0.68 m apart, has about 4.
+pub const DENSE: u8 = 2;
+
+/// How many other points of its node a point needs within [`LONE_RADIUS`]
+/// spacings not to be [`LONE`]. Two: a point along a line (a power line, a
+/// pole, a fence wire) has one on each side.
+pub const LONE_BELOW: usize = 2;
+
+/// How far around a point to look for the neighbours that keep it from
+/// being [`LONE`], in its node's spacings ([`PointSpread::spacing`]). On a
+/// surface sampled at the spacing, a circle twice that wide holds about 12
+/// points; along a line sampled at it, 4.
+pub const LONE_RADIUS: f32 = 2.0;
+
+/// How many other points of its node a point needs within [`DENSE_RADIUS`]
+/// level spacings to be [`DENSE`]: two thirds of the 9 a full level has.
+pub const DENSE_FROM: usize = 6;
+
+/// How far around a point to look for the neighbours that make it
+/// [`DENSE`], in its level's spacings ([`OctreeShape::node_spacing`]).
+pub const DENSE_RADIUS: f32 = 2.0;
+
+/// The radii [`neighbour_flags`] counts neighbours within, in metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NeighbourRadii {
+    pub lone: f32,
+    pub dense: f32,
+}
+
+/// Hashes [`neighbour_flags`]' packed cells with one multiply: they're
+/// made here, not by an attacker, so std's DoS-proof (and slower) hash isn't
+/// needed.
+#[derive(Default, Clone, Copy)]
+struct CellHash;
+
+impl std::hash::BuildHasher for CellHash {
+    type Hasher = CellHasher;
+    fn build_hasher(&self) -> CellHasher {
+        CellHasher(0)
+    }
+}
+
+struct CellHasher(u64);
+
+impl std::hash::Hasher for CellHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        // Fibonacci hashing: the high bits, which hashbrown uses, mix all of
+        // the key's.
+        self.0 = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 ^= self.0 >> 29;
+    }
+}
+
+/// [`LONE`] and [`DENSE`] for each of `positions`, from how many others are
+/// within `radii` of it. Found with a grid of cells as wide as the larger
+/// radius, so each point only looks in its own cell and the 26 around it,
+/// and stops counting once it has enough. Without a positive length for a
+/// radius, no point is [`LONE`] or [`DENSE`].
+pub fn neighbour_flags(positions: &[[f32; 3]], radii: NeighbourRadii) -> Vec<u8> {
+    let valid = |radius: f32| radius > 0.0 && radius.is_finite();
+    let lone_sq = if valid(radii.lone) {
+        radii.lone * radii.lone
+    } else {
+        -1.0
+    };
+    let dense_sq = if valid(radii.dense) {
+        radii.dense * radii.dense
+    } else {
+        -1.0
+    };
+    let cell = lone_sq.max(dense_sq).sqrt();
+    let flags_of = |lone: usize, dense: usize| {
+        let lone = lone_sq > 0.0 && lone < LONE_BELOW;
+        (if lone { LONE } else { 0 }) | (if dense >= DENSE_FROM { DENSE } else { 0 })
+    };
+    if !valid(cell) || positions.is_empty() {
+        return vec![flags_of(0, 0); positions.len()];
+    }
+    let min = positions
+        .iter()
+        .fold(Vec3::splat(f32::INFINITY), |min, p| min.min(Vec3::from(*p)));
+    // Cells as 21 bits an axis, which covers more than a million cells.
+    const AXIS: u32 = 1 << 21;
+    let cell_of = |p: &[f32; 3]| {
+        ((Vec3::from(*p) - min) / cell)
+            .as_uvec3()
+            .min(UVec3::splat(AXIS - 1))
+    };
+    let pack = |c: UVec3| (u64::from(c.z) << 42) | (u64::from(c.y) << 21) | u64::from(c.x);
+    let mut sorted: Vec<(u64, u32)> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (pack(cell_of(p)), i as u32))
+        .collect();
+    sorted.sort_unstable();
+    let mut cells: HashMap<u64, (usize, usize), CellHash> = HashMap::default();
+    let mut start = 0;
+    for run in sorted.chunk_by(|a, b| a.0 == b.0) {
+        cells.insert(run[0].0, (start, start + run.len()));
+        start += run.len();
+    }
+    // Its own cell first, where most neighbours are.
+    let offsets: Vec<IVec3> = std::iter::once(IVec3::ZERO)
+        .chain(
+            (0..27)
+                .map(|i| IVec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1))
+                .filter(|offset| *offset != IVec3::ZERO),
+        )
+        .collect();
+    // The positions in cell order, so a cell's are next to each other.
+    let near: Vec<Vec3> = sorted
+        .iter()
+        .map(|&(_, i)| Vec3::from(positions[i as usize]))
+        .collect();
+    let mut flags = vec![0; positions.len()];
+    let mut ranges = Vec::with_capacity(27);
+    let mut start = 0;
+    for run in sorted.chunk_by(|a, b| a.0 == b.0) {
+        // The cells around this one, looked up once for all its points.
+        let centre = cell_of(&positions[run[0].1 as usize]).as_ivec3();
+        ranges.clear();
+        for offset in &offsets {
+            let cell = centre + *offset;
+            if cell.min_element() < 0 || cell.max_element() >= AXIS as i32 {
+                continue;
+            }
+            if let Some(&range) = cells.get(&pack(cell.as_uvec3())) {
+                ranges.push(range);
+            }
+        }
+        for (at, &(_, index)) in (start..).zip(run) {
+            let p = near[at];
+            let (mut lone, mut dense) = (0, 0);
+            'cells: for &(from, to) in &ranges {
+                for (other, q) in (from..).zip(&near[from..to]) {
+                    if other == at {
+                        continue;
+                    }
+                    let distance_sq = p.distance_squared(*q);
+                    lone += usize::from(distance_sq <= lone_sq);
+                    dense += usize::from(distance_sq <= dense_sq);
+                    if lone >= LONE_BELOW && dense >= DENSE_FROM {
+                        break 'cells;
+                    }
+                }
+            }
+            flags[index as usize] = flags_of(lone, dense);
+        }
+        start += run.len();
+    }
+    flags
+}
+
+/// A node being drawn, as [`finest_spacing`] needs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawnNode {
+    pub key: VoxelKey,
+    /// How far apart its points are, in metres ([`PointSpread::spacing`]).
+    pub spacing: f32,
+    /// Where in its cube it has points ([`PointSpread::occupancy`]).
+    pub occupancy: u64,
+}
+
+/// What the drawn nodes below a node add in each of its octants (see
+/// [`octant`]): the finest spacing of any of them, and the cells of the
+/// octant where they have points, as [`occupancy`] numbers a cube's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FinerBelow {
+    pub spacing: [f32; 8],
+    pub cells: [u64; 8],
+}
+
+impl FinerBelow {
+    /// Nothing finer than `spacing` drawn anywhere below.
+    fn none(spacing: f32) -> Self {
+        Self {
+            spacing: [spacing; 8],
+            cells: [0; 8],
+        }
+    }
+
+    /// The spacing a point of a node `spacing` apart is never drawn below,
+    /// at `offset` from the node's centre in a cube `2 × half_side` wide:
+    /// the finest drawn below it in its octant, if that has points in the
+    /// point's cell; else its own. `points.wgsl` works it out the same way.
+    #[cfg(test)]
+    pub fn floor_at(&self, spacing: f32, offset: Vec3, half_side: f32) -> f32 {
+        let upper = offset.cmpge(Vec3::ZERO);
+        let octant = usize::from(upper.x) | usize::from(upper.y) << 1 | usize::from(upper.z) << 2;
+        let within = offset + Vec3::select(upper, Vec3::ZERO, Vec3::splat(half_side));
+        let last = (OCCUPANCY_CELLS - 1) as f32;
+        let [x, y, z] = (within / half_side * OCCUPANCY_CELLS as f32)
+            .floor()
+            .clamp(Vec3::ZERO, Vec3::splat(last))
+            .to_array()
+            .map(|c| c as u32);
+        let cell = x + OCCUPANCY_CELLS * (y + OCCUPANCY_CELLS * z);
+        if self.cells[octant] >> cell & 1 == 1 {
+            self.spacing[octant]
+        } else {
+            spacing
+        }
+    }
+}
+
+/// Where in the cube of `key`'s ancestor's child `child` (the octant of the
+/// ancestor the path down to `key` goes through) node `key`'s `occupancy`
+/// is, as that cube's cells: the same cells for the child itself, fewer
+/// and coarser for nodes further down, which cover part of a cell or less.
+fn occupancy_in(child: &VoxelKey, key: &VoxelKey, occupancy: u64) -> u64 {
+    let depth = (key.level - child.level) as u32;
+    if depth == 0 {
+        return occupancy;
+    }
+    // Where the node's cube starts in the child's, in the node's cells.
+    let [ox, oy, oz] = [
+        key.x - (child.x << depth),
+        key.y - (child.y << depth),
+        key.z - (child.z << depth),
+    ]
+    .map(|offset| offset as u32 * OCCUPANCY_CELLS);
+    let n = OCCUPANCY_CELLS;
+    (0..n * n * n)
+        .filter(|bit| occupancy >> bit & 1 == 1)
+        .fold(0, |cells, bit| {
+            let [x, y, z] =
+                [ox + bit % n, oy + bit / n % n, oz + bit / (n * n)].map(|c| c >> depth);
+            cells | 1 << (x + n * (y + n * z))
+        })
+}
+
+/// For each drawn node, what the drawn nodes below it add in each of its
+/// octants (see [`FinerBelow`]): its own spacing and no cells where
+/// nothing finer is drawn there.
 ///
 /// The octree is additive: a node stays drawn under its children, and where
 /// several levels are drawn their points add up to about the density of the
 /// finest one. So a point should be sized by the finest node drawn around
 /// it, not by its own node's spacing, or a parent's big points cover its
-/// children's small ones. The renderer gives each node these spacings, and
-/// the vertex shader lets each point shrink to as little as its octant's
-/// (see `AdaptiveSize::diameter_px` in the renderer). Bounding it by what's
+/// children's small ones. The renderer gives each node these, and the
+/// vertex shader lets each point shrink to as little as its octant's
+/// spacing where a finer node has points in its cell (see
+/// `AdaptiveSize::diameter_px` in the renderer). Bounding it by what's
 /// drawn, rather than trusting the LOD to have refined, means a parent's
 /// points stay big over a child that hasn't loaded yet, that the point budget
-/// left out, or that holds fewer points than its level should.
+/// left out, or that holds fewer points than its level should; bounding it
+/// by where they have points means a child with points in only part of its
+/// cube doesn't shrink the parent's across the rest, where there'd be gaps.
 ///
-/// Nodes below count with their `spread_spacing`: one that only has points
-/// in a corner of an octant mustn't shrink the points across all of it.
-pub fn finest_spacing(drawn: &[DrawnNode]) -> HashMap<VoxelKey, [f32; 8]> {
-    let mut finest: HashMap<VoxelKey, [f32; 8]> = drawn
+/// A node below that's no finer than the node itself changes nothing.
+pub fn finest_spacing(drawn: &[DrawnNode]) -> HashMap<VoxelKey, FinerBelow> {
+    let mut finest: HashMap<VoxelKey, FinerBelow> = drawn
         .iter()
-        .map(|node| (node.key, [node.spacing; 8]))
+        .map(|node| (node.key, FinerBelow::none(node.spacing)))
         .collect();
+    let own: HashMap<VoxelKey, f32> = drawn.iter().map(|node| (node.key, node.spacing)).collect();
     for node in drawn {
         // Walk up from the node, telling each drawn ancestor about it in the
         // octant the path down goes through.
         let mut child = node.key;
         while let Some(parent) = child.parent() {
-            if let Some(octants) = finest.get_mut(&parent) {
-                let slot = &mut octants[octant(&child)];
-                *slot = slot.min(node.spread_spacing);
+            if let Some(below) = finest.get_mut(&parent)
+                && node.spacing < own[&parent]
+            {
+                let octant = octant(&child);
+                below.spacing[octant] = below.spacing[octant].min(node.spacing);
+                below.cells[octant] |= occupancy_in(&child, &node.key, node.occupancy);
             }
             child = parent;
         }
@@ -834,7 +1241,7 @@ mod tests {
         DrawnNode {
             key,
             spacing,
-            spread_spacing: spacing,
+            occupancy: u64::MAX,
         }
     }
 
@@ -851,15 +1258,20 @@ mod tests {
             filled(key(1, 0, 1, 1), 4.0),
         ];
         let finest = finest_spacing(&drawn);
-        assert_eq!(finest[&root], [8.0, 1.0, 8.0, 8.0, 8.0, 8.0, 4.0, 8.0]);
+        assert_eq!(
+            finest[&root].spacing,
+            [8.0, 1.0, 8.0, 8.0, 8.0, 8.0, 4.0, 8.0]
+        );
         // The level 2 node is in its parent's octant 2 (upper Y), the level
         // 3 node in its parent's octant 1 | 4.
         assert_eq!(
-            finest[&key(1, 1, 0, 0)],
+            finest[&key(1, 1, 0, 0)].spacing,
             [4.0, 4.0, 1.0, 4.0, 4.0, 4.0, 4.0, 4.0]
         );
-        assert_eq!(finest[&key(2, 2, 1, 0)][5], 1.0);
-        assert_eq!(finest[&key(3, 5, 2, 1)], [1.0; 8]);
+        assert_eq!(finest[&key(2, 2, 1, 0)].spacing[5], 1.0);
+        assert_eq!(finest[&key(3, 5, 2, 1)], FinerBelow::none(1.0));
+        // Filled children fill their octants; nothing is below the others.
+        assert_eq!(finest[&root].cells, [0, !0, 0, 0, 0, 0, !0, 0]);
     }
 
     #[test]
@@ -867,18 +1279,62 @@ mod tests {
         // A child holding fewer points than its level should (as writers do
         // in sparse areas) mustn't make its parent's points shrink.
         let drawn = [filled(VoxelKey::ROOT, 1.0), filled(key(1, 0, 0, 0), 2.0)];
-        assert_eq!(finest_spacing(&drawn)[&VoxelKey::ROOT], [1.0; 8]);
+        assert_eq!(
+            finest_spacing(&drawn)[&VoxelKey::ROOT],
+            FinerBelow::none(1.0)
+        );
+    }
+
+    /// The root of a 200 m cube (`full_octree`), 2 m apart, over a child in
+    /// octant 0 (`occupancy` in its own cube) 0.1 m apart.
+    fn root_over_child(occupancy: u64) -> FinerBelow {
+        let drawn = [
+            filled(VoxelKey::ROOT, 2.0),
+            DrawnNode {
+                key: key(1, 0, 0, 0),
+                spacing: 0.1,
+                occupancy,
+            },
+        ];
+        finest_spacing(&drawn)[&VoxelKey::ROOT]
     }
 
     #[test]
-    fn finest_spacing_should_not_let_a_bunched_child_shrink_its_whole_octant() {
-        let shape = full_octree(1, 1).shape();
-        // 100 points 0.5 m apart, in one 5 m patch of a 100 m cube: spread
-        // over the cube they'd be 10 m apart.
-        let child = DrawnNode::new(&shape, key(1, 0, 0, 0), 0.5, 100);
-        assert_eq!(child.spread_spacing, 10.0);
-        let drawn = [filled(VoxelKey::ROOT, 2.0), child];
-        assert_eq!(finest_spacing(&drawn)[&VoxelKey::ROOT][0], 2.0);
+    fn finest_spacing_should_shrink_a_parent_only_where_a_child_has_points() {
+        // A dense patch in the child's lowest corner cell, 25 m wide.
+        let below = root_over_child(1);
+        let floor = |x: f32, y: f32| below.floor_at(2.0, Vec3::new(x, y, -90.0), HALFSIZE);
+        // Over the patch: down to the child's spacing.
+        assert_eq!(floor(-90.0, -90.0), 0.1);
+        // Elsewhere in the octant, the child has no points: its own.
+        assert_eq!(floor(-60.0, -90.0), 2.0);
+        assert_eq!(floor(-10.0, -10.0), 2.0);
+        // Other octants have nothing below.
+        assert_eq!(floor(90.0, -90.0), 2.0);
+    }
+
+    #[test]
+    fn finest_spacing_should_place_a_grandchilds_points_in_the_childs_cells() {
+        // The child (1, 0, 0, 0) is the cube from -100 to 0; its grandchild
+        // (2, 1, 0, 1) the cube x -50..0, y -100..-50, z -50..0. Points in
+        // the grandchild's top corner cell (12.5 m) are in the child's cell
+        // x 3, y 1, z 3 (25 m).
+        let drawn = [
+            filled(VoxelKey::ROOT, 2.0),
+            DrawnNode {
+                key: key(2, 1, 0, 1),
+                spacing: 0.5,
+                occupancy: 1 << 63,
+            },
+        ];
+        let below = finest_spacing(&drawn)[&VoxelKey::ROOT];
+        assert_eq!(below.cells[0], 1 << (3 + 4 + 48));
+        assert_eq!(below.spacing[0], 0.5);
+        let at = Vec3::new(-5.0, -55.0, -5.0);
+        assert_eq!(below.floor_at(2.0, at, HALFSIZE), 0.5);
+        // The child's cell is coarser: all of it counts, but no more.
+        assert_eq!(below.floor_at(2.0, at - 15.0, HALFSIZE), 0.5);
+        assert_eq!(below.floor_at(2.0, at - 30.0, HALFSIZE), 2.0);
     }
 
     #[test]
@@ -887,8 +1343,219 @@ mod tests {
         // there can still shrink to the level 2 node's spacing.
         let drawn = [filled(VoxelKey::ROOT, 8.0), filled(key(2, 3, 3, 3), 2.0)];
         let finest = finest_spacing(&drawn);
-        assert_eq!(finest[&VoxelKey::ROOT][7], 2.0);
+        assert_eq!(finest[&VoxelKey::ROOT].spacing[7], 2.0);
         assert_eq!(finest.len(), 2);
+    }
+
+    #[test]
+    fn occupancy_should_set_the_cells_with_points() {
+        let shape = full_octree(1, 1).shape();
+        // The root cube is -100..100: cells 50 m wide.
+        let points = [
+            [-99.0, -99.0, -99.0],
+            [99.0, -99.0, -99.0],
+            [0.0, 60.0, 99.0],
+            // Just outside the cube, by rounding: the cell at its edge.
+            [100.01, 100.01, 100.01],
+        ];
+        let cells = occupancy(&shape, &VoxelKey::ROOT, &points);
+        assert_eq!(cells, 1 | 1 << 3 | 1 << (2 + 4 * 3 + 16 * 3) | 1 << 63);
+        // A child's cells are its own cube's: 25 m wide.
+        assert_eq!(
+            occupancy(&shape, &key(1, 1, 1, 1), &[[30.0, 1.0, 1.0]]),
+            1 << 1
+        );
+        assert_eq!(occupancy(&shape, &VoxelKey::ROOT, &[]), 0);
+    }
+
+    /// `n` points `step` apart along X from the origin.
+    fn line(n: usize, step: f32) -> Vec<[f32; 3]> {
+        (0..n).map(|i| [i as f32 * step, 0.0, 0.0]).collect()
+    }
+
+    /// The indices of the points `neighbour_flags` gives `flag`, looking
+    /// `radius` around for both flags.
+    fn flagged(positions: &[[f32; 3]], radius: f32, flag: u8) -> Vec<usize> {
+        let radii = NeighbourRadii {
+            lone: radius,
+            dense: radius,
+        };
+        let flags = neighbour_flags(positions, radii);
+        (0..flags.len()).filter(|&i| flags[i] & flag != 0).collect()
+    }
+
+    #[test]
+    fn neighbour_flags_should_find_lone_points_without_two_neighbours() {
+        // A line 1 m apart: each point has one on each side within 2 m, and
+        // the ends one at 1 m and another just within, at 2 m.
+        assert!(flagged(&line(10, 1.0), 2.0, LONE).is_empty());
+        // 3 m apart, none has a neighbour within 2 m.
+        assert_eq!(flagged(&line(4, 3.0), 2.0, LONE), [0, 1, 2, 3]);
+        // A pair alone has one neighbour each.
+        let mut points = line(10, 0.5);
+        points.extend([[50.0, 50.0, 50.0], [50.5, 50.0, 50.0]]);
+        assert_eq!(flagged(&points, 2.0, LONE), [10, 11]);
+        // The ends of a line 1.5 m apart have only one within 2 m.
+        assert_eq!(flagged(&line(5, 1.5), 2.0, LONE), [0, 4]);
+    }
+
+    #[test]
+    fn neighbour_flags_should_find_dense_points_with_six_neighbours() {
+        // A grid 1 m apart, 2 m around: 12 within the circle inside, 5 at a
+        // corner, 8 along an edge.
+        let grid: Vec<_> = layer(10, 1.0, 0.0).collect();
+        let dense = flagged(&grid, 2.0, DENSE);
+        assert!(dense.contains(&55) && dense.contains(&5), "{dense:?}");
+        assert!(!dense.contains(&0) && !dense.contains(&99), "{dense:?}");
+        // The fixture's ground: 1.25 m apart, under a level 0.68 m apart.
+        let ground: Vec<_> = layer(10, 1.25, 0.0).collect();
+        assert!(flagged(&ground, DENSE_RADIUS * 0.68, DENSE).is_empty());
+    }
+
+    #[test]
+    fn neighbour_flags_should_flag_nothing_without_a_radius() {
+        let radii = |lone, dense| NeighbourRadii { lone, dense };
+        let grid: Vec<_> = layer(4, 0.1, 0.0).collect();
+        for radius in [0.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(
+                neighbour_flags(&line(4, 3.0), radii(radius, radius)),
+                [0; 4]
+            );
+            let dense = neighbour_flags(&grid, radii(radius, 1.0));
+            assert!(dense.iter().all(|flags| *flags == DENSE), "{dense:?}");
+            let lone = neighbour_flags(&line(4, 3.0), radii(1.0, radius));
+            assert!(lone.iter().all(|flags| *flags == LONE), "{lone:?}");
+        }
+        assert!(neighbour_flags(&[], radii(1.0, 1.0)).is_empty());
+    }
+
+    /// [`neighbour_flags`] by comparing every pair.
+    fn flags_by_brute_force(positions: &[[f32; 3]], radii: NeighbourRadii) -> Vec<u8> {
+        let within = |i: usize, radius: f32| {
+            let p = Vec3::from(positions[i]);
+            (0..positions.len())
+                .filter(|&j| {
+                    j != i && p.distance_squared(Vec3::from(positions[j])) <= radius * radius
+                })
+                .count()
+        };
+        (0..positions.len())
+            .map(|i| {
+                let lone = if within(i, radii.lone) < LONE_BELOW {
+                    LONE
+                } else {
+                    0
+                };
+                let dense = if within(i, radii.dense) >= DENSE_FROM {
+                    DENSE
+                } else {
+                    0
+                };
+                lone | dense
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn neighbour_flags_should_match_comparing_every_pair(
+            positions in proptest::collection::vec(
+                proptest::array::uniform3(-20.0_f32..20.0), 0..200),
+            lone in 0.5_f32..8.0,
+            dense in 0.5_f32..8.0,
+        ) {
+            let radii = NeighbourRadii { lone, dense };
+            proptest::prop_assert_eq!(
+                neighbour_flags(&positions, radii),
+                flags_by_brute_force(&positions, radii)
+            );
+        }
+
+        #[test]
+        fn occupancy_should_set_one_bit_per_point_in_a_cell_it_is_in(
+            points in proptest::collection::vec(
+                proptest::array::uniform3(-100.0_f32..100.0), 1..50),
+        ) {
+            let shape = full_octree(1, 1).shape();
+            let cells = occupancy(&shape, &VoxelKey::ROOT, &points);
+            for p in &points {
+                let [x, y, z] = p.map(|c| (((c + 100.0) / 50.0) as u32).min(3));
+                proptest::prop_assert!(cells >> (x + 4 * y + 16 * z) & 1 == 1);
+            }
+            proptest::prop_assert!(cells.count_ones() as usize <= points.len());
+        }
+    }
+
+    #[test]
+    fn measured_spacing_should_find_a_grids_spacing_on_its_face() {
+        // A 10 x 10 grid 0.5 m apart, standing up like a wall.
+        let wall: Vec<[f32; 3]> = (0..100)
+            .map(|i| [3.0, (i % 10) as f32 * 0.5, (i / 10) as f32 * 0.5])
+            .collect();
+        let spacing = measured_spacing(&wall);
+        assert!((spacing - 0.5).abs() < 0.06, "{spacing}");
+        assert_eq!(measured_spacing(&wall[..1]), f32::INFINITY);
+    }
+
+    /// An `n` x `n` grid `step` apart on the ground, at height `z`.
+    fn layer(n: u32, step: f32, z: f32) -> impl Iterator<Item = [f32; 3]> {
+        (0..n * n).map(move |i| [(i % n) as f32 * step, (i / n) as f32 * step, z])
+    }
+
+    #[test]
+    fn measured_spacing_should_count_a_canopy_over_the_ground_as_two_surfaces() {
+        // Each layer is 1 m apart; together they'd look 0.7 m apart over
+        // the footprint, and points that size would leave gaps in each.
+        let two_layers: Vec<_> = layer(40, 1.0, 0.0).chain(layer(40, 1.0, 15.0)).collect();
+        let spacing = measured_spacing(&two_layers);
+        assert!((spacing - 1.0).abs() < 0.15, "{spacing}");
+    }
+
+    #[test]
+    fn measured_spacing_should_not_count_holes_as_surface() {
+        // Two 20 x 20 m patches 1 m apart, with 60 m of nothing between.
+        let patches: Vec<_> = layer(20, 1.0, 0.0)
+            .chain(layer(20, 1.0, 0.0).map(|[x, y, z]| [x + 80.0, y, z]))
+            .collect();
+        let spacing = measured_spacing(&patches);
+        assert!((spacing - 1.0).abs() < 0.2, "{spacing}");
+    }
+
+    #[test]
+    fn measured_spacing_should_not_count_lone_points_as_surface() {
+        // Ground 2 m apart over 60 x 60 m, and 30 points scattered through
+        // the air over 230 m, as in fixture-sparse.copc.laz. Counting each
+        // in a voxel of its own measured the ground nearly 3 times sparser.
+        let mut points: Vec<_> = layer(30, 2.0, 0.0).collect();
+        let mut rng = 1_u32;
+        let mut unit = || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            rng as f32 / u32::MAX as f32
+        };
+        for _ in 0..30 {
+            points.push([
+                unit() * 230.0 - 85.0,
+                unit() * 230.0 - 85.0,
+                10.0 + unit() * 50.0,
+            ]);
+        }
+        let spacing = measured_spacing(&points);
+        assert!((spacing - 2.0).abs() < 0.3, "{spacing}");
+    }
+
+    #[test]
+    fn node_spacing_should_use_the_levels_for_too_few_points() {
+        let shape = OctreeShape {
+            halfsize: 100.0,
+            spacing: 8.0,
+            ..OctreeShape::default()
+        };
+        let grid: Vec<_> = layer(10, 0.5, 0.0).collect();
+        let spacing = node_spacing(&shape, &VoxelKey::ROOT, &grid);
+        assert!((spacing - 0.5).abs() < 0.06, "{spacing}");
+        let few = &grid[..MIN_MEASURED_POINTS - 1];
+        assert_eq!(node_spacing(&shape, &VoxelKey::ROOT, few), 8.0);
+        assert_eq!(node_spacing(&shape, &key(2, 0, 0, 0), &[]), 2.0);
     }
 
     #[test]

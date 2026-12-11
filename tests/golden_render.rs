@@ -1057,6 +1057,75 @@ fn adaptive_points_should_not_cover_more_than_fixed_from_far_away() {
     );
 }
 
+/// fixture-sparse.copc.laz's dense patch from the south, adaptive. The
+/// root's points over the patch are drawn no bigger than the patch's own,
+/// rather than as bumps on it, and the scattered points around it as big as
+/// the gaps between them.
+#[test]
+fn sparse_patch_adaptive_should_match_golden() {
+    let view = [
+        "--target",
+        "500026,5400026,100.65",
+        "--distance",
+        "30",
+        "--yaw",
+        "-90",
+        "--pitch",
+        "35",
+    ];
+    let Some(image) = render_source("sparse_patch_adaptive", &common::fixture_sparse(), &view)
+    else {
+        return;
+    };
+    assert_matches_golden("sparse_patch_adaptive", &image);
+}
+
+/// Pixels of the blue the lone points in the air of fixture-sparse.copc.laz
+/// are drawn in.
+fn blue_pixels(image: &Rgb) -> usize {
+    image
+        .pixels
+        .iter()
+        .filter(|[r, g, b]| *b > r.saturating_add(80) && *b > g.saturating_add(60))
+        .count()
+}
+
+/// fixture-sparse.copc.laz's 30 lone points in the air are its root's,
+/// whose points are 3 m apart, which from 120 m away would be drawn at the
+/// largest size. Adaptive sizes draw them as the LOD would have refined them
+/// instead: no bigger than 4 px points.
+#[test]
+fn adaptive_should_draw_lone_points_small() {
+    let with = |flags: &[&str]| -> Option<Rgb> {
+        let mut argv = vec![
+            "--target",
+            "500030,5400030,120",
+            "--distance",
+            "120",
+            "--yaw",
+            "-90",
+            "--pitch",
+            "10",
+            "--no-edl",
+        ];
+        argv.extend_from_slice(flags);
+        let name = format!("lone_{}", flags.join("_"));
+        render_source(&name, &common::fixture_sparse(), &argv)
+    };
+    let (Some(adaptive), Some(fixed)) = (
+        with(&["--point-size-mode", "adaptive"]),
+        with(&["--point-size", "4"]),
+    ) else {
+        return;
+    };
+    let (adaptive, fixed) = (blue_pixels(&adaptive), blue_pixels(&fixed));
+    eprintln!("lone points' pixels: adaptive {adaptive}, fixed 4 px {fixed}");
+    assert!(
+        adaptive > 0 && adaptive <= fixed,
+        "lone points' pixels: adaptive {adaptive}, fixed 4 px {fixed}"
+    );
+}
+
 /// The same view from a file and over HTTP gives the same pixels.
 #[test]
 fn render_over_http_should_match_render_from_file() {

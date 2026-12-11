@@ -25,6 +25,7 @@
 //! The same passes can also run without a window (see [`PointRenderer::headless`])
 //! and be read back as an image with [`PointRenderer::capture`].
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -98,7 +99,8 @@ struct NodeUniforms {
     centre: [f32; 3],
     /// Metres between the node's points.
     spacing: f32,
-    /// [`lod::finest_spacing`] for the node: octants 0 to 3, then 4 to 7.
+    /// [`lod::FinerBelow::spacing`] for the node: octants 0 to 3, then 4
+    /// to 7.
     finest: [[f32; 4]; 2],
     /// Multiplies the node's RGB: see [`PointColor::Rgb`].
     color_scale: f32,
@@ -113,9 +115,14 @@ struct NodeUniforms {
     /// Which of the frame's drawn nodes this is, counting from 1, as the
     /// pick pass reports it.
     pick_id: u32,
+    /// Half the side of the node's cube: an octant's side.
+    half_side: f32,
     /// Where WGSL puts `filters`: at a multiple of 16 bytes.
-    _padding: [u32; 2],
+    _padding: u32,
     filters: [FilterUniform; MAX_FILTERS],
+    /// [`lod::FinerBelow::cells`] for the node, each octant's `u64` as two
+    /// `u32`s, low half first: octants 0 and 1 in the first `vec4`, and so on.
+    finer_cells: [[u32; 4]; 4],
 }
 
 impl NodeUniforms {
@@ -123,12 +130,16 @@ impl NodeUniforms {
         shape: &lod::OctreeShape,
         key: &VoxelKey,
         spacing: f32,
-        finest: [f32; 8],
+        finer: &lod::FinerBelow,
         color: PointColor,
         scalar: ScalarUniforms,
         filters: FilterUniforms,
     ) -> Self {
-        let [a, b, c, d, e, f, g, h] = finest;
+        let [a, b, c, d, e, f, g, h] = finer.spacing;
+        let (min, max) = shape.node_cube(key);
+        let halves = finer
+            .cells
+            .map(|cells| [cells as u32, (cells >> 32) as u32]);
         Self {
             centre: shape.node_centre(key).to_array(),
             spacing,
@@ -138,8 +149,13 @@ impl NodeUniforms {
             scalar_range: scalar.range,
             filter_count: filters.count,
             pick_id: 0,
-            _padding: [0; 2],
+            half_side: (max.x - min.x) / 2.0,
+            _padding: 0,
             filters: filters.filters,
+            finer_cells: std::array::from_fn(|i| {
+                let [low, high] = [halves[2 * i], halves[2 * i + 1]];
+                [low[0], low[1], high[0], high[1]]
+            }),
         }
     }
 }
@@ -247,63 +263,6 @@ impl ScalarUniforms {
         }
     }
 }
-
-/// How far apart a node's points are, in metres: measured from the points
-/// themselves, or the octree's spacing for the level if there are too few.
-///
-/// The octree's spacing is only what the level aims for. Writers put every
-/// point of a sparse area in the lowest node there, which then holds many
-/// more points than its level's spacing says, and in a sparse cloud a level
-/// can hold far fewer.
-fn node_spacing(shape: &lod::OctreeShape, key: &VoxelKey, measured: f32) -> f32 {
-    if measured.is_finite() {
-        measured
-    } else {
-        shape.node_spacing(key)
-    }
-}
-
-/// Roughly how far apart points are on the surfaces they sample, in metres:
-/// the square root of the surface area per point. Infinite for fewer than
-/// two points.
-///
-/// The area is the number of voxels the points touch times a voxel's face,
-/// with voxels a few spacings wide so that every one on a surface holds
-/// points. Counting voxels rather than the bounding box means a canopy over
-/// the ground counts as two surfaces, a wall as its face rather than its
-/// footprint, and a river or a gap between buildings as no surface at all.
-fn measured_spacing(positions: &[[f32; 3]]) -> f32 {
-    if positions.len() < 2 {
-        return f32::INFINITY;
-    }
-    let count = positions.len() as f32;
-    let (min, max) = positions.iter().fold(
-        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-        |(min, max), p| (min.min(Vec3::from(*p)), max.max(Vec3::from(*p))),
-    );
-    // A first guess from the two longest sides of the box, which is right
-    // for one flat surface and too small for several.
-    let mut sides = (max - min).to_array();
-    sides.sort_by(f32::total_cmp);
-    let rough = (sides[1] * sides[2] / count).sqrt();
-    if !(rough > 0.0 && rough.is_finite()) {
-        return rough;
-    }
-    let voxel = VOXELS_PER_SPACING * rough;
-    let mut voxels: Vec<[u32; 3]> = positions
-        .iter()
-        .map(|p| ((Vec3::from(*p) - min) / voxel).as_uvec3().to_array())
-        .collect();
-    voxels.sort_unstable();
-    voxels.dedup();
-    (voxels.len() as f32 * voxel * voxel / count).sqrt()
-}
-
-/// How many first-guess spacings wide [`measured_spacing`]'s voxels are.
-/// Wide enough that a surface sampled several times over (ground under a
-/// canopy, say, where the first guess is too small) still has points in
-/// almost every voxel it crosses, and narrow enough to see holes.
-const VOXELS_PER_SPACING: f32 = 3.0;
 
 /// A clip plane every point is inside.
 const NO_CLIP: Vec4 = Vec4::W;
@@ -533,8 +492,18 @@ pub const DEFAULT_MAX_POINT_PX: f32 = 20.0;
 /// depth. Where finer nodes are drawn over it (the octree is additive),
 /// it's halved once per level of refinement the LOD would have made there,
 /// i.e. until it's within `target_spacing_px`, but never below the spacing
-/// of the finest node actually drawn in that octant of its node
-/// ([`lod::finest_spacing`]).
+/// of the finest node actually drawn in that octant of its node, if that
+/// node has points near it ([`lod::finest_spacing`]). Only points whose
+/// own node is as dense around them as its level takes shrink
+/// ([`lod::DENSE`]): around the others the data was sparser, all of it is
+/// in their node, and the nodes below hold other things nearby, if any.
+///
+/// Lone points ([`lod::PointSpread::isolated`]) have no floor: there's no
+/// surface around them to leave gaps in, and kept at their node's spacing
+/// (which nothing finer drawn around them shrinks) they'd be drawn bigger
+/// than every point on the surfaces near them. So they're drawn as the
+/// LOD would have refined them: at most `fill` times the target spacing,
+/// or as their node's other points where those are already finer than it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdaptiveSize {
     /// Diameter as a multiple of the spacing. Circles on a square grid
@@ -551,12 +520,13 @@ pub struct AdaptiveSize {
 
 impl AdaptiveSize {
     /// The diameter in pixels of a point whose node's points are
-    /// `spacing_px` apart on screen at its depth, in an octant where the
-    /// finest drawn node's points are `finest_px` apart (`spacing_px` if
-    /// none finer is drawn). `points.wgsl` does the same sums on the GPU;
-    /// this copy is for testing them.
+    /// `spacing_px` apart on screen at its depth, where the finest drawn
+    /// node with points near it has them `finest_px` apart (`spacing_px` if
+    /// none finer is: see [`lod::FinerBelow::floor_at`]), with `flags`
+    /// ([`lod::PointSpread::flags`]). `points.wgsl` does the same sums on
+    /// the GPU; this copy is for testing them.
     #[cfg(test)]
-    fn diameter_px(&self, spacing_px: f32, finest_px: f32) -> f32 {
+    fn diameter_px(&self, spacing_px: f32, finest_px: f32, flags: u8) -> f32 {
         // Each refinement halves the spacing; the LOD refines until it's
         // within the target.
         let halvings = (spacing_px / self.target_spacing_px.max(1e-6))
@@ -564,7 +534,14 @@ impl AdaptiveSize {
             .ceil()
             .max(0.0);
         let refined = spacing_px * (-halvings).exp2();
-        let spacing = spacing_px.min(refined.max(finest_px));
+        let floor = if flags & lod::LONE != 0 {
+            0.0
+        } else if flags & lod::DENSE != 0 {
+            finest_px
+        } else {
+            spacing_px
+        };
+        let spacing = spacing_px.min(refined.max(floor));
         (self.fill * spacing).clamp(self.min_px, self.max_px)
     }
 
@@ -897,6 +874,7 @@ struct NodeBuffer {
     positions: wgpu::Buffer,
     /// `None` when the file has no colour.
     colors: Option<wgpu::Buffer>,
+    /// Each point's LAS class, and its flags above it: see [`class_bits`].
     classes: wgpu::Buffer,
     /// Heights to draw at instead of Z, from extra dimensions.
     heights: PerHeight<Option<wgpu::Buffer>>,
@@ -907,9 +885,30 @@ struct NodeBuffer {
     /// loaded, if any.
     filters: Option<FilterBuffer>,
     count: u32,
-    /// [`measured_spacing`] of the node's points.
-    measured_spacing: f32,
+    /// [`lod::PointSpread::spacing`] of the node's points.
+    spacing: f32,
+    /// [`lod::PointSpread::occupancy`] of the node's points.
+    occupancy: u64,
     last_drawn: u64,
+}
+
+/// Where a point's [`lod::PointSpread::flags`] are in its class bits on the
+/// GPU: above the class, which takes the low 8. `points.wgsl` has the same.
+const FLAGS_SHIFT: u32 = 8;
+
+/// What a node's class buffer holds: each point's class, plus its
+/// [`lod::PointSpread::flags`] from [`FLAGS_SHIFT`] up. Only a node with
+/// flags set (most have some) needs a copy.
+fn class_bits<'a>(classes: &'a [u32], flags: &[u8]) -> Cow<'a, [u32]> {
+    if flags.iter().all(|flags| *flags == 0) {
+        return Cow::Borrowed(classes);
+    }
+    let bits = classes
+        .iter()
+        .zip(flags)
+        .map(|(class, flags)| class | u32::from(*flags) << FLAGS_SHIFT)
+        .collect();
+    Cow::Owned(bits)
 }
 
 /// A node's values of one dimension, on the GPU: see [`crate::dimensions::NodeScalar`].
@@ -960,8 +959,10 @@ struct PointPipelines {
 }
 
 /// Where each kind of value a point pipeline reads is bound: positions in
-/// slot 0, the colouring's values in 1, lifted heights in 2 and filter
-/// values in 3.
+/// slot 0, the colouring's values in 1, lifted heights in 2, filter values
+/// in 3 and classes in 4. Every pipeline reads the classes: besides the
+/// class, which colouring by class needs, they flag lone points, which
+/// adaptive sizes draw smaller (see [`class_bits`]).
 struct PointBuffers<'a> {
     position: wgpu::VertexBufferLayout<'a>,
     color: wgpu::VertexBufferLayout<'a>,
@@ -994,11 +995,11 @@ impl PointPipelines {
         Self {
             height: pipeline("height", None, false),
             rgb: pipeline("rgb", Some(&buffers.color), false),
-            class: pipeline("class", Some(&buffers.class), false),
+            class: pipeline("class", None, false),
             dimension: pipeline("dimension", Some(&buffers.scalar), false),
             height_lifted: pipeline("height", None, true),
             rgb_lifted: pipeline("rgb", Some(&buffers.color), true),
-            class_lifted: pipeline("class", Some(&buffers.class), true),
+            class_lifted: pipeline("class", None, true),
             dimension_lifted: pipeline("dimension", Some(&buffers.scalar), true),
         }
     }
@@ -1056,9 +1057,8 @@ fn point_pipeline(
         slots.resize(3, None);
         slots.push(Some(buffers.filter.clone()));
     }
-    while matches!(slots.last(), Some(None)) {
-        slots.pop();
-    }
+    slots.resize(4, None);
+    slots.push(Some(buffers.class.clone()));
     let (fragment, format, pick_suffix) = if variant.pick {
         ("fs_pick", PICK_FORMAT, "_pick")
     } else {
@@ -1114,9 +1114,9 @@ impl PickPipelines {
         };
         Self {
             height: pipeline("height", None, false),
-            class: pipeline("class", Some(&buffers.class), false),
+            class: pipeline("class", None, false),
             height_lifted: pipeline("height", None, true),
-            class_lifted: pipeline("class", Some(&buffers.class), true),
+            class_lifted: pipeline("class", None, true),
         }
     }
 
@@ -1230,7 +1230,7 @@ impl PointRenderer {
         // same 6 quad vertices, so the GPU steps these buffers per point.
         let position_attributes = wgpu::vertex_attr_array![0 => Float32x3];
         let color_attributes = wgpu::vertex_attr_array![1 => Unorm16x4];
-        let class_attributes = wgpu::vertex_attr_array![1 => Uint32];
+        let class_attributes = wgpu::vertex_attr_array![4 => Uint32];
         let scalar_attributes = wgpu::vertex_attr_array![1 => Float32];
         let height_attributes = wgpu::vertex_attr_array![2 => Float32];
         let filter_attributes = wgpu::vertex_attr_array![3 => Float32x4];
@@ -1654,7 +1654,10 @@ impl PointRenderer {
                 .colors
                 .as_ref()
                 .map(|colors| upload("node_colors", bytemuck::cast_slice(colors))),
-            classes: upload("node_classes", bytemuck::cast_slice(&data.classes)),
+            classes: upload(
+                "node_classes",
+                bytemuck::cast_slice(&class_bits(&data.classes, &data.spread.flags)),
+            ),
             heights: points.extra_heights.map(|_, heights| {
                 heights
                     .as_ref()
@@ -1667,7 +1670,8 @@ impl PointRenderer {
             }),
             filters,
             count: positions.len() as u32,
-            measured_spacing: measured_spacing(positions),
+            spacing: data.spread.spacing,
+            occupancy: data.spread.occupancy,
             // Count as just drawn, so a node isn't evicted before its first frame.
             last_drawn: self.frame,
         };
@@ -2145,9 +2149,7 @@ impl PointRenderer {
             let offset = (draw.uniforms as u64 * self.node_stride) as u32;
             pass.set_bind_group(1, &viewport.nodes.bind_group, &[offset]);
             pass.set_vertex_buffer(0, node.positions.slice(..));
-            if by_class {
-                pass.set_vertex_buffer(1, node.classes.slice(..));
-            }
+            pass.set_vertex_buffer(4, node.classes.slice(..));
             if let Some(heights) = lifted {
                 pass.set_vertex_buffer(2, heights.slice(..));
             }
@@ -2692,19 +2694,17 @@ impl PointRenderer {
             };
             pass.set_pipeline(pipelines.pick(color, lifted.is_some(), scalar.is_some()));
             pass.set_vertex_buffer(0, node.positions.slice(..));
+            pass.set_vertex_buffer(4, node.classes.slice(..));
             if let Some(filters) = filter_values {
                 pass.set_vertex_buffer(3, filters.values.slice(..));
             }
             match color {
-                PointColor::Height | PointColor::Missing => {}
+                PointColor::Height | PointColor::Missing | PointColor::Classification => {}
                 PointColor::Rgb { .. } => {
                     // The RGB pipeline needs both buffers; a node without
                     // colour can't be drawn with it.
                     let Some(colors) = &node.colors else { continue };
                     pass.set_vertex_buffer(1, colors.slice(..));
-                }
-                PointColor::Classification => {
-                    pass.set_vertex_buffer(1, node.classes.slice(..));
                 }
                 PointColor::Dimension => {
                     if let Some(scalar) = scalar {
@@ -2734,10 +2734,12 @@ impl PointRenderer {
         let drawn: Vec<lod::DrawnNode> = drawable
             .iter()
             .map(|id| {
-                let shape = &self.octree_shape(id.cloud);
                 let node = &self.nodes[id];
-                let spacing = node_spacing(shape, &id.key, node.measured_spacing);
-                lod::DrawnNode::new(shape, id.key, spacing, node.count)
+                lod::DrawnNode {
+                    key: id.key,
+                    spacing: node.spacing,
+                    occupancy: node.occupancy,
+                }
             })
             .collect();
         // Per cloud: the clouds' octrees are separate, so one's nodes never
@@ -2764,7 +2766,7 @@ impl PointRenderer {
                 &self.octree_shape(id.cloud),
                 &node.key,
                 node.spacing,
-                finest[drawn_as][&node.key],
+                &finest[drawn_as][&node.key],
                 color,
                 ScalarUniforms::of(buffer, color, style.dimension.as_ref()),
                 filters,
@@ -3075,8 +3077,9 @@ fn picked_point(reading: &PickReading, bytes: &[u8]) -> PickedPoint {
     let half = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().expect("2 bytes"));
     PickedPoint {
         position: Vec3::new(float(0), float(4), float(8)),
-        // Classes are stored widened to u32; LAS classes fit in a byte.
-        class: word(24).min(255) as u8,
+        // Classes are stored widened to u32, with flags above the class (see
+        // `class_bits`); LAS classes fit in a byte.
+        class: (word(24) & 0xff) as u8,
         color: reading.has_color.then(|| [half(16), half(18), half(20)]),
         scalar: reading
             .scalar
@@ -3125,7 +3128,7 @@ fn finest_spacing_of(
     cloud: LayerId,
     ids: &[NodeId],
     drawn: &[lod::DrawnNode],
-) -> HashMap<VoxelKey, [f32; 8]> {
+) -> HashMap<VoxelKey, lod::FinerBelow> {
     let of_cloud: Vec<lod::DrawnNode> = ids
         .iter()
         .zip(drawn)
@@ -3319,17 +3322,21 @@ mod tests {
         target_spacing_px: 2.0,
     };
 
+    const DENSE: u8 = lod::DENSE;
+    const LONE: u8 = lod::LONE;
+
     #[test]
     fn diameter_px_should_scale_with_spacing_where_nothing_finer_is_drawn() {
         // Up close past the finest level: the node's spacing, times fill.
-        assert_eq!(SIZE.diameter_px(8.0, 8.0), 12.0);
-        assert!((SIZE.diameter_px(1.6, 1.6) - 2.4).abs() < 1e-6);
+        assert_eq!(SIZE.diameter_px(8.0, 8.0, DENSE), 12.0);
+        assert!((SIZE.diameter_px(1.6, 1.6, DENSE) - 2.4).abs() < 1e-6);
     }
 
     #[test]
     fn diameter_px_should_clamp_to_min_and_max() {
-        assert_eq!(SIZE.diameter_px(0.1, 0.1), 1.0);
-        assert_eq!(SIZE.diameter_px(100.0, 100.0), 20.0);
+        assert_eq!(SIZE.diameter_px(0.1, 0.1, DENSE), 1.0);
+        assert_eq!(SIZE.diameter_px(100.0, 100.0, DENSE), 20.0);
+        assert_eq!(SIZE.diameter_px(0.1, 0.1, LONE), 1.0);
     }
 
     #[test]
@@ -3337,20 +3344,89 @@ mod tests {
         // 12 px apart, so the LOD refined three times here (12 → 6 → 3 →
         // 1.5, within 2 px). With those levels drawn the parent's points are
         // drawn for 1.5 px, like its great-grandchildren's.
-        assert_eq!(SIZE.diameter_px(12.0, 1.5), 1.5 * 1.5);
+        assert_eq!(SIZE.diameter_px(12.0, 1.5, DENSE), 1.5 * 1.5);
         // Finer nodes drawn elsewhere in the octant (nearer the camera)
         // don't shrink it further.
-        assert_eq!(SIZE.diameter_px(12.0, 0.1), 1.5 * 1.5);
+        assert_eq!(SIZE.diameter_px(12.0, 0.1, DENSE), 1.5 * 1.5);
         // Only the child drawn (the rest not loaded yet, or over the
         // budget): only down to the child's spacing, so no gaps open up.
-        assert_eq!(SIZE.diameter_px(12.0, 6.0), 6.0 * 1.5);
+        assert_eq!(SIZE.diameter_px(12.0, 6.0, DENSE), 6.0 * 1.5);
+    }
+
+    #[test]
+    fn diameter_px_should_keep_a_sparse_points_spacing_over_finer_nodes() {
+        // Its node holds everything around it, so the finer nodes drawn
+        // there add nothing between it and its neighbours.
+        assert_eq!(SIZE.diameter_px(12.0, 1.5, 0), 12.0 * 1.5);
     }
 
     #[test]
     fn diameter_px_should_not_shrink_points_already_within_the_target() {
         // The far side of a parent whose near side was refined.
-        assert_eq!(SIZE.diameter_px(2.0, 0.1), 3.0);
-        assert!((SIZE.diameter_px(1.2, 0.1) - 1.8).abs() < 1e-6);
+        assert_eq!(SIZE.diameter_px(2.0, 0.1, DENSE), 3.0);
+        assert!((SIZE.diameter_px(1.2, 0.1, DENSE) - 1.8).abs() < 1e-6);
+        assert_eq!(SIZE.diameter_px(2.0, 0.1, LONE), 3.0);
+    }
+
+    #[test]
+    fn diameter_px_should_draw_a_lone_point_as_the_lod_would_have_refined_it() {
+        // A point 30 px from its node's others, with nothing finer drawn
+        // around it: they'd be drawn at the largest size, but it's drawn as
+        // if refined to within the target (30 → 15 → 7.5 → 3.75 → 1.875).
+        assert_eq!(SIZE.diameter_px(30.0, 30.0, 0), 20.0);
+        assert_eq!(SIZE.diameter_px(30.0, 30.0, LONE), 1.875 * 1.5);
+        // No bigger than the surface points around it.
+        assert!(SIZE.diameter_px(30.0, 30.0, LONE) <= SIZE.diameter_px(30.0, 1.5, DENSE));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn diameter_px_should_never_draw_a_lone_point_bigger_than_others(
+            spacing_px in 0.01_f32..1000.0,
+            finest in 0.0_f32..1.0,
+            flags in 0_u8..4,
+        ) {
+            let finest_px = finest * spacing_px;
+            let lone = SIZE.diameter_px(spacing_px, finest_px, LONE | flags);
+            proptest::prop_assert!(lone <= SIZE.diameter_px(spacing_px, finest_px, flags & !LONE));
+            proptest::prop_assert!(lone <= SIZE.fill * SIZE.target_spacing_px + 1e-4);
+            proptest::prop_assert!(lone >= SIZE.min_px);
+        }
+
+        #[test]
+        fn diameter_px_should_only_shrink_dense_points_to_finer_nodes(
+            spacing_px in 0.01_f32..1000.0,
+            finest in 0.0_f32..1.0,
+        ) {
+            let finest_px = finest * spacing_px;
+            let dense = SIZE.diameter_px(spacing_px, finest_px, DENSE);
+            let sparse = SIZE.diameter_px(spacing_px, finest_px, 0);
+            proptest::prop_assert!(dense <= sparse);
+            proptest::prop_assert_eq!(sparse, SIZE.diameter_px(spacing_px, spacing_px, DENSE));
+        }
+
+        #[test]
+        fn diameter_px_should_stay_between_min_and_max(
+            spacing_px in 0.0_f32..1000.0,
+            finest in 0.0_f32..1.0,
+            flags in 0_u8..4,
+        ) {
+            let size = SIZE.diameter_px(spacing_px, finest * spacing_px, flags);
+            proptest::prop_assert!((SIZE.min_px..=SIZE.max_px).contains(&size));
+        }
+    }
+
+    #[test]
+    fn class_bits_should_put_each_points_flags_above_its_class() {
+        let classes = [2, 6, 5, 2];
+        assert!(matches!(class_bits(&classes, &[0; 4]), Cow::Borrowed(_)));
+        let (lone, dense) = (u32::from(lod::LONE) << 8, u32::from(lod::DENSE) << 8);
+        assert_eq!(
+            *class_bits(&classes, &[0, lod::LONE, lod::DENSE, lod::LONE]),
+            [2, 6 | lone, 5 | dense, 2 | lone]
+        );
+        // As `points.wgsl` reads them.
+        assert_eq!((lone, dense), (256, 512));
     }
 
     #[test]
@@ -3368,7 +3444,10 @@ mod tests {
             spacing: 8.0,
             ..lod::OctreeShape::default()
         };
-        let finest = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let finer = lod::FinerBelow {
+            spacing: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            cells: std::array::from_fn(|octant| ((octant as u64 + 1) << 32) | (octant as u64 * 16)),
+        };
         let color = PointColor::rgb(false);
         let scalar = ScalarUniforms {
             no_value: true,
@@ -3385,11 +3464,23 @@ mod tests {
         };
         let filters = FilterUniforms::of(&columns, &[not_ground]);
         let uniforms =
-            NodeUniforms::new(&shape, &VoxelKey::ROOT, 8.0, finest, color, scalar, filters);
+            NodeUniforms::new(&shape, &VoxelKey::ROOT, 8.0, &finer, color, scalar, filters);
         assert_eq!(
             uniforms.finest,
             [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
         );
+        // Each octant's cells as its low then high 32 bits, two octants to
+        // a vec4.
+        assert_eq!(
+            uniforms.finer_cells,
+            [
+                [0, 1, 16, 2],
+                [32, 3, 48, 4],
+                [64, 5, 80, 6],
+                [96, 7, 112, 8]
+            ]
+        );
+        assert_eq!(uniforms.half_side, 100.0);
         assert_eq!(uniforms.color_scale, 257.0);
         assert_eq!(
             (uniforms.no_value, uniforms.scalar_range),
@@ -3408,14 +3499,18 @@ mod tests {
         // `Node` in points.wgsl: two vec4s' worth, two more of octants,
         // then the colour scale, the no-value flag and the scalar range (at
         // an 8-byte boundary, as WGSL puts a vec2) in a whole vec4; then the
-        // filter count, and the filters at the next multiple of 16 bytes,
-        // where WGSL puts an array of structs of 16 bytes, each 16 bytes.
+        // filter count, pick id and half side, and the filters at the next
+        // multiple of 16 bytes, where WGSL puts an array of structs of 16
+        // bytes, each 16 bytes; then the cells, an array of vec4s.
         assert_eq!(std::mem::offset_of!(NodeUniforms, scalar_range), 56);
         assert_eq!(std::mem::offset_of!(NodeUniforms, filter_count), 64);
+        assert_eq!(std::mem::offset_of!(NodeUniforms, half_side), 72);
         assert_eq!(std::mem::offset_of!(NodeUniforms, filters), 80);
         assert_eq!(size_of::<FilterUniform>(), 16);
         assert_eq!(std::mem::offset_of!(FilterUniform, value), 8);
-        assert_eq!(size_of::<NodeUniforms>(), 80 + 16 * MAX_FILTERS);
+        let cells = 80 + 16 * MAX_FILTERS;
+        assert_eq!(std::mem::offset_of!(NodeUniforms, finer_cells), cells);
+        assert_eq!(size_of::<NodeUniforms>(), cells + 64);
     }
 
     fn confidence() -> FilterDimension {
@@ -3498,52 +3593,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn node_spacing_should_prefer_the_measured_spacing() {
-        let shape = lod::OctreeShape {
-            halfsize: 100.0,
-            spacing: 8.0,
-            ..lod::OctreeShape::default()
-        };
-        assert_eq!(node_spacing(&shape, &VoxelKey::ROOT, 12.0), 12.0);
-        assert_eq!(node_spacing(&shape, &VoxelKey::ROOT, f32::INFINITY), 8.0);
-    }
-
-    #[test]
-    fn measured_spacing_should_find_a_grids_spacing_on_its_face() {
-        // A 10 x 10 grid 0.5 m apart, standing up like a wall.
-        let wall: Vec<[f32; 3]> = (0..100)
-            .map(|i| [3.0, (i % 10) as f32 * 0.5, (i / 10) as f32 * 0.5])
-            .collect();
-        let spacing = measured_spacing(&wall);
-        assert!((spacing - 0.5).abs() < 0.06, "{spacing}");
-        assert_eq!(measured_spacing(&wall[..1]), f32::INFINITY);
-    }
-
-    /// An `n` x `n` grid `step` apart on the ground, at height `z`.
-    fn layer(n: u32, step: f32, z: f32) -> impl Iterator<Item = [f32; 3]> {
-        (0..n * n).map(move |i| [(i % n) as f32 * step, (i / n) as f32 * step, z])
-    }
-
-    #[test]
-    fn measured_spacing_should_count_a_canopy_over_the_ground_as_two_surfaces() {
-        // Each layer is 1 m apart; together they'd look 0.7 m apart over
-        // the footprint, and points that size would leave gaps in each.
-        let two_layers: Vec<_> = layer(40, 1.0, 0.0).chain(layer(40, 1.0, 15.0)).collect();
-        let spacing = measured_spacing(&two_layers);
-        assert!((spacing - 1.0).abs() < 0.15, "{spacing}");
-    }
-
-    #[test]
-    fn measured_spacing_should_not_count_holes_as_surface() {
-        // Two 20 x 20 m patches 1 m apart, with 60 m of nothing between.
-        let patches: Vec<_> = layer(20, 1.0, 0.0)
-            .chain(layer(20, 1.0, 0.0).map(|[x, y, z]| [x + 80.0, y, z]))
-            .collect();
-        let spacing = measured_spacing(&patches);
-        assert!((spacing - 1.0).abs() < 0.2, "{spacing}");
-    }
-
     /// Two clouds' ids.
     const A: LayerId = LayerId(0);
     const B: LayerId = LayerId(1);
@@ -3589,10 +3638,10 @@ mod tests {
         let node = |key, spacing| lod::DrawnNode {
             key,
             spacing,
-            spread_spacing: spacing,
+            occupancy: u64::MAX,
         };
         let drawn = [node(root, 8.0), node(child, 1.0)];
-        assert_eq!(finest_spacing_of(A, &ids, &drawn)[&root], [8.0; 8]);
+        assert_eq!(finest_spacing_of(A, &ids, &drawn)[&root].spacing, [8.0; 8]);
         assert!(!finest_spacing_of(B, &ids, &drawn).contains_key(&root));
     }
 

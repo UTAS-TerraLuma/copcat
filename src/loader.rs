@@ -22,7 +22,7 @@ use crate::dimensions::{DimensionReader, NodeScalar, ScalarDimension};
 use crate::filter::{FilterColumn, FilterDimension, MAX_FILTERS};
 use crate::heights::{ExtraDimension, HeightKind, HeightSettings, HeightSource, PerHeight};
 use crate::http_source::{HttpSource, MAX_PARALLEL_REQUESTS};
-use crate::lod::Octree;
+use crate::lod::{Octree, OctreeShape, PointSpread};
 
 /// Nodes downloaded per round trip. Matching the HTTP source's parallelism keeps
 /// every connection busy, and small batches let the worker react quickly when
@@ -51,6 +51,8 @@ pub struct NodeData {
     /// the order asked for, one per position. A dimension the file doesn't
     /// have is left out.
     pub filters: Vec<FilterColumn>,
+    /// How the points are spread, for sizing them adaptively.
+    pub spread: PointSpread,
 }
 
 /// What to decode into each node, besides positions, colours and classes.
@@ -303,6 +305,7 @@ fn serve<S: ByteSource>(
             .collect(),
     )
     .centred_at(info.local_octree_centre());
+    let shape = octree.shape();
     if !events.send(Event::Opened(Box::new(OpenedCloud { info, octree }))) {
         return Ok(());
     }
@@ -342,6 +345,7 @@ fn serve<S: ByteSource>(
         }
         let decoding = Decoding {
             origin,
+            shape,
             extra_heights: &extra_heights,
             readers: &readers,
         };
@@ -458,6 +462,8 @@ impl Readers {
 struct Decoding<'a> {
     /// Positions (and heights) are relative to this.
     origin: [f64; 3],
+    /// The octree's cube, in the same local coordinates.
+    shape: OctreeShape,
     /// The heights read from extra dimensions.
     extra_heights: &'a PerHeight<Option<ExtraDimension>>,
     /// The dimensions being coloured and filtered by.
@@ -528,6 +534,7 @@ fn decode_node(
 ) -> Result<NodeData, CopcError> {
     let Decoding {
         origin,
+        shape,
         extra_heights,
         readers,
     } = *decoding;
@@ -548,11 +555,12 @@ fn decode_node(
         header.las_header(),
         fields,
     )?;
-    let positions = chunk
+    let positions: Vec<[f32; 3]> = chunk
         .positions()
         .ok_or(CopcError::PartialDecode(chunk.fields))?
         .map(|position| cloud::to_local(position, origin))
         .collect();
+    let spread = PointSpread::measure(&shape, &entry.key, &positions);
     // Each point's extra bytes are the end of its record.
     let cloud = chunk.cloud();
     let record_len = cloud.record_len();
@@ -603,6 +611,7 @@ fn decode_node(
         classes,
         scalar,
         filters,
+        spread,
     })
 }
 
