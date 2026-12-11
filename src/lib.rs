@@ -41,15 +41,16 @@ pub use export::{RenderArgs, render};
 pub use heights::HeightSettings;
 pub use summary::{CloudSummary, SummaryPoint, read_cloud, read_cloud_in_frame};
 
-/// Opens the viewer window and blocks until it's closed. `initial_source` is a
-/// COPC URL or file path to load on startup, reading its heights from where
-/// `heights` says, and `compare_source` one to compare with it, in its
-/// coordinates, once it's open.
+/// Opens the viewer window and blocks until it's closed. `sources` are COPC
+/// URLs or file paths to open on startup, reading their heights from where
+/// `heights` says: the first is shown, and the others opened beside it to
+/// switch to. `compare_source` is one to compare with the first, in the same
+/// coordinates.
 ///
 /// Settings come from the user's and the workspace's settings files (see
 /// [`ConfigLocations::from_env`]).
 pub fn run_viewer(
-    initial_source: Option<String>,
+    sources: Vec<String>,
     compare_source: Option<String>,
     heights: HeightSettings,
 ) -> eframe::Result {
@@ -85,7 +86,7 @@ pub fn run_viewer(
         Box::new(|cc| {
             let app = app::ViewerApp::new(
                 cc,
-                initial_source,
+                sources,
                 compare_source,
                 heights,
                 Some(ConfigLocations::from_env()),
@@ -118,7 +119,24 @@ pub fn viewer_app(
     initial_source: Option<String>,
     heights: HeightSettings,
 ) -> Result<impl eframe::App + use<>, &'static str> {
-    app::ViewerApp::new(cc, initial_source, None, heights, None)
+    app::ViewerApp::new(
+        cc,
+        initial_source.into_iter().collect(),
+        None,
+        heights,
+        None,
+    )
+}
+
+/// [`viewer_app`], opening every one of `sources`, the first shown. Not a
+/// stable API.
+#[doc(hidden)]
+pub fn viewer_app_opening(
+    cc: &eframe::CreationContext<'_>,
+    sources: Vec<String>,
+    heights: HeightSettings,
+) -> Result<impl eframe::App + use<>, &'static str> {
+    app::ViewerApp::new(cc, sources, None, heights, None)
 }
 
 /// [`viewer_app`], comparing `compare_source` with `initial_source` once
@@ -132,7 +150,7 @@ pub fn viewer_app_comparing(
 ) -> Result<impl eframe::App + use<>, &'static str> {
     app::ViewerApp::new(
         cc,
-        Some(initial_source),
+        vec![initial_source],
         Some(compare_source),
         heights,
         None,
@@ -148,5 +166,11 @@ pub fn viewer_app_with_settings(
     heights: HeightSettings,
     locations: ConfigLocations,
 ) -> Result<impl eframe::App + use<>, &'static str> {
-    app::ViewerApp::new(cc, initial_source, None, heights, Some(locations))
+    app::ViewerApp::new(
+        cc,
+        initial_source.into_iter().collect(),
+        None,
+        heights,
+        Some(locations),
+    )
 }

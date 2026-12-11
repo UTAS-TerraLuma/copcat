@@ -12,9 +12,10 @@
 //!    (see [`Viewport::set_markers`]),
 //! 5. debug lines, depth-tested against the points but not shaded by EDL.
 //!
-//! The points can come from two clouds at once (see [`CloudSlot`]): nodes
-//! are kept by [`NodeId`], and how each cloud's points are coloured is in
-//! [`PointStyle`] per cloud.
+//! Nodes of any number of open clouds are kept, by [`NodeId`], but at most
+//! two clouds are drawn at once (see [`CloudSlot`]): [`PointStyle::clouds`]
+//! says which is A and which B, and how each one's points are coloured is
+//! in [`PointStyle`] per slot.
 //!
 //! To colour two clouds by where they differ ([`PointStyle::difference`]),
 //! the points pass draws each cloud into a scratch target of its own, and a
@@ -38,7 +39,7 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::{OrbitCamera, Projection};
 use crate::classification::{self, ClassMask};
-use crate::cloud::{CloudSlot, NodeId, PerCloud};
+use crate::cloud::{CloudSlot, LayerId, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
 use crate::dimensions::ScalarDimension;
 use crate::filter::{FilterColumn, FilterDimension, MAX_FILTERS, PointFilter};
@@ -610,6 +611,22 @@ pub struct PointStyle {
     /// dimension (see [`PointRenderer::has_node_with`]), so not at all in a
     /// cloud without that dimension.
     pub filters: Vec<PointFilter>,
+    /// Which cloud is drawn as A and which as B: the slots `color`,
+    /// `height` and `difference` refer to. The same cloud for both while
+    /// only one is drawn.
+    pub clouds: PerCloud<LayerId>,
+}
+
+impl PointStyle {
+    /// The slot the nodes of `cloud` are drawn in: B only for the cloud
+    /// drawn as B (and not also as A).
+    fn slot_of(&self, cloud: LayerId) -> CloudSlot {
+        if cloud == self.clouds.b && cloud != self.clouds.a {
+            CloudSlot::B
+        } else {
+            CloudSlot::A
+        }
+    }
 }
 
 /// Colouring by a dimension: which, and the values at the ends of the
@@ -662,8 +679,8 @@ pub struct PointRenderer {
     /// Bytes from one node's uniforms to the next: their size rounded up to
     /// the device's uniform offset alignment (usually 256).
     node_stride: u64,
-    /// Each cloud's octree, for its nodes' centres and spacing.
-    octree_shapes: PerCloud<lod::OctreeShape>,
+    /// Each open cloud's octree, for its nodes' centres and spacing.
+    octree_shapes: HashMap<LayerId, lod::OctreeShape>,
     /// The EDL bind group includes the depth texture, so it's rebuilt with
     /// the render target.
     edl_bind_group_layout: wgpu::BindGroupLayout,
@@ -1266,7 +1283,7 @@ impl PointRenderer {
             bind_group_layout,
             node_bind_group_layout,
             node_stride,
-            octree_shapes: PerCloud::default(),
+            octree_shapes: HashMap::new(),
             edl_bind_group_layout,
             nodes: HashMap::new(),
             resident_points: 0,
@@ -1359,10 +1376,15 @@ impl PointRenderer {
         self.z_range = z_range;
     }
 
-    /// The octree of the cloud in `slot`, which adaptive point sizes are
-    /// worked out from. Set it when a cloud opens.
-    pub fn set_octree_shape(&mut self, slot: CloudSlot, shape: lod::OctreeShape) {
-        self.octree_shapes[slot] = shape;
+    /// The octree of `cloud`, which adaptive point sizes are worked out
+    /// from. Set it when a cloud opens.
+    pub fn set_octree_shape(&mut self, cloud: LayerId, shape: lod::OctreeShape) {
+        self.octree_shapes.insert(cloud, shape);
+    }
+
+    /// The octree of `cloud`, as set when it opened.
+    fn octree_shape(&self, cloud: LayerId) -> lod::OctreeShape {
+        self.octree_shapes.get(&cloud).copied().unwrap_or_default()
     }
 
     /// Whether node `id` is loaded with what's needed to draw it: the values
@@ -1454,17 +1476,17 @@ impl PointRenderer {
         }
     }
 
-    /// Drops every node, of both clouds.
+    /// Drops every node, of every cloud.
     pub fn clear_nodes(&mut self) {
         self.nodes.clear();
         self.resident_points = 0;
     }
 
-    /// Drops the nodes of the cloud in `slot`, for closing or reopening it.
-    pub fn clear_cloud(&mut self, slot: CloudSlot) {
+    /// Drops the nodes of `cloud`, for closing or reopening it.
+    pub fn clear_cloud(&mut self, cloud: LayerId) {
         let resident = &mut self.resident_points;
         self.nodes.retain(|id, node| {
-            let other = id.cloud != slot;
+            let other = id.cloud != cloud;
             if !other {
                 *resident -= u64::from(node.count);
             }
@@ -1672,6 +1694,7 @@ impl PointRenderer {
             .enumerate()
             .map(|(uniforms, (&id, filtered))| NodeDraw {
                 id,
+                slot: style.slot_of(id.cloud),
                 uniforms,
                 filtered,
             })
@@ -1996,7 +2019,7 @@ impl PointRenderer {
         for slot in CloudSlot::ALL {
             let of_cloud: Vec<NodeDraw> = nodes
                 .iter()
-                .filter(|draw| draw.id.cloud == slot)
+                .filter(|draw| draw.slot == slot)
                 .copied()
                 .collect();
             let points_target = PointTarget {
@@ -2093,8 +2116,8 @@ impl PointRenderer {
             pass.set_bind_group(1, &viewport.nodes.bind_group, &[offset]);
             // Every node of a cloud has the same buffers, so in practice
             // this picks the same pipeline for each of a cloud's nodes.
-            let color = colors[draw.id.cloud];
-            let lifted = node.heights[heights[draw.id.cloud]].as_ref();
+            let color = colors[draw.slot];
+            let lifted = node.heights[heights[draw.slot]].as_ref();
             // Without values of the dimension, a node is drawn grey by the
             // height pipelines (its uniforms say so; see `ScalarUniforms`).
             let scalar = match color {
@@ -2151,7 +2174,7 @@ impl PointRenderer {
         let drawn: Vec<lod::DrawnNode> = drawable
             .iter()
             .map(|id| {
-                let shape = &self.octree_shapes[id.cloud];
+                let shape = &self.octree_shape(id.cloud);
                 let node = &self.nodes[id];
                 let spacing = node_spacing(shape, &id.key, node.measured_spacing);
                 lod::DrawnNode::new(shape, id.key, spacing, node.count)
@@ -2160,8 +2183,8 @@ impl PointRenderer {
         // Per cloud: the clouds' octrees are separate, so one's nodes never
         // make the other's points smaller.
         let finest = PerCloud {
-            a: finest_spacing_of(CloudSlot::A, drawable, &drawn),
-            b: finest_spacing_of(CloudSlot::B, drawable, &drawn),
+            a: finest_spacing_of(style.clouds.a, drawable, &drawn),
+            b: finest_spacing_of(style.clouds.b, drawable, &drawn),
         };
         let stride = self.node_stride as usize;
         let mut bytes = vec![0; drawable.len() * stride];
@@ -2171,15 +2194,16 @@ impl PointRenderer {
             .zip(&drawn)
             .zip(bytes.chunks_exact_mut(stride))
         {
-            let color = style.color[id.cloud];
+            let drawn_as = style.slot_of(id.cloud);
+            let color = style.color[drawn_as];
             let buffer = &self.nodes[id];
             let filters = FilterUniforms::of(buffer.filter_columns(), &style.filters);
             filtered.push(filters.count > 0);
             let uniforms = NodeUniforms::new(
-                &self.octree_shapes[id.cloud],
+                &self.octree_shape(id.cloud),
                 &node.key,
                 node.spacing,
-                finest[id.cloud][&node.key],
+                finest[drawn_as][&node.key],
                 color,
                 ScalarUniforms::of(buffer, color, style.dimension.as_ref()),
                 filters,
@@ -2424,6 +2448,8 @@ fn probes_signature(probes: &[DepthProbe], drawable: &[NodeId], style: &PointSty
 #[derive(Clone, Copy, Debug)]
 struct NodeDraw {
     id: NodeId,
+    /// Which of the clouds drawn it's in.
+    slot: CloudSlot,
     /// Where its [`NodeUniforms`] are in the viewport's buffer, counted in
     /// nodes.
     uniforms: usize,
@@ -2448,17 +2474,17 @@ struct PassColors<'a> {
     dimension: Option<&'a DimensionStyle>,
 }
 
-/// [`lod::finest_spacing`] for the drawn nodes of the cloud in `slot`.
-/// `drawn` has one entry per node in `ids`.
+/// [`lod::finest_spacing`] for the drawn nodes of `cloud`. `drawn` has one
+/// entry per node in `ids`.
 fn finest_spacing_of(
-    slot: CloudSlot,
+    cloud: LayerId,
     ids: &[NodeId],
     drawn: &[lod::DrawnNode],
 ) -> HashMap<VoxelKey, [f32; 8]> {
     let of_cloud: Vec<lod::DrawnNode> = ids
         .iter()
         .zip(drawn)
-        .filter(|(id, _)| id.cloud == slot)
+        .filter(|(id, _)| id.cloud == cloud)
         .map(|(_, node)| *node)
         .collect();
     lod::finest_spacing(&of_cloud)
@@ -2863,7 +2889,11 @@ mod tests {
         assert!((spacing - 1.0).abs() < 0.2, "{spacing}");
     }
 
-    fn cached(cloud: CloudSlot, x: i32, last_drawn: u64) -> CachedNode {
+    /// Two clouds' ids.
+    const A: LayerId = LayerId(0);
+    const B: LayerId = LayerId(1);
+
+    fn cached(cloud: LayerId, x: i32, last_drawn: u64) -> CachedNode {
         let key = VoxelKey {
             level: 1,
             x,
@@ -2880,22 +2910,19 @@ mod tests {
     #[test]
     fn choose_evictions_should_free_the_least_recently_drawn_of_either_cloud() {
         let candidates = vec![
-            cached(CloudSlot::A, 0, 5),
-            cached(CloudSlot::B, 0, 2),
-            cached(CloudSlot::A, 1, 3),
-            cached(CloudSlot::B, 1, 9),
+            cached(A, 0, 5),
+            cached(B, 0, 2),
+            cached(A, 1, 3),
+            cached(B, 1, 9),
         ];
         // 400 resident, 200 allowed: the two drawn longest ago go.
         let evicted = choose_evictions(candidates, 400, 200);
-        assert_eq!(
-            evicted,
-            [cached(CloudSlot::B, 0, 0).id, cached(CloudSlot::A, 1, 0).id]
-        );
+        assert_eq!(evicted, [cached(B, 0, 0).id, cached(A, 1, 0).id]);
     }
 
     #[test]
     fn choose_evictions_should_keep_everything_within_the_budget() {
-        let candidates = vec![cached(CloudSlot::A, 0, 1), cached(CloudSlot::B, 0, 1)];
+        let candidates = vec![cached(A, 0, 1), cached(B, 0, 1)];
         assert!(choose_evictions(candidates, 200, 200).is_empty());
     }
 
@@ -2903,21 +2930,15 @@ mod tests {
     fn finest_spacing_of_should_not_let_one_clouds_nodes_shrink_the_others() {
         let root = VoxelKey::ROOT;
         let child = root.children()[0];
-        let ids = [
-            NodeId::new(CloudSlot::A, root),
-            NodeId::new(CloudSlot::B, child),
-        ];
+        let ids = [NodeId::new(A, root), NodeId::new(B, child)];
         let node = |key, spacing| lod::DrawnNode {
             key,
             spacing,
             spread_spacing: spacing,
         };
         let drawn = [node(root, 8.0), node(child, 1.0)];
-        assert_eq!(
-            finest_spacing_of(CloudSlot::A, &ids, &drawn)[&root],
-            [8.0; 8]
-        );
-        assert!(!finest_spacing_of(CloudSlot::B, &ids, &drawn).contains_key(&root));
+        assert_eq!(finest_spacing_of(A, &ids, &drawn)[&root], [8.0; 8]);
+        assert!(!finest_spacing_of(B, &ids, &drawn).contains_key(&root));
     }
 
     #[test]

@@ -229,12 +229,15 @@ fn comparing_should_list_both_layers_and_hide_show_and_close_the_second() {
     harness.run_ok();
     harness.get_by_label("Close comparison").click();
     harness.run_ok();
+    // Back to showing A alone: no A and B checkboxes, but B stays open, a
+    // radio button to switch to in the Layers section.
     assert_eq!(layer_ticked(&harness, "B"), None);
-    assert_eq!(
-        layer_ticked(&harness, "A"),
-        None,
-        "the Layers section shows only while comparing"
-    );
+    assert_eq!(layer_ticked(&harness, "A"), None);
+    let radios = harness
+        .query_all_by_label("fixture.copc.laz")
+        .filter(|node| node.accesskit_node().role() == Role::RadioButton)
+        .count();
+    assert_eq!(radios, 2, "both clouds stay listed");
     assert_eq!(
         points_drawn(&harness).as_deref(),
         Some("7.7 k points drawn")

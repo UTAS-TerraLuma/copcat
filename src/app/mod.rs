@@ -6,7 +6,10 @@
 //!   shortcuts, and the [`Keymap`](commands::Keymap).
 //! - [`settings`]: what the user can tweak, as plain data.
 //! - [`session`]: an open cloud, its loader and per-frame LOD.
-//! - [`clouds`]: the primary cloud and the one compared with it, together.
+//! - [`layers`]: the open layers (clouds), which is shown or which two are
+//!   compared, and opening, switching and closing them.
+//! - [`clouds`]: the clouds drawn (the one shown, or the two compared),
+//!   together.
 //! - [`scene`]: drawing the 3D views, Explore mode's included.
 //! - [`camera_input`]: mouse control of a 3D view's camera.
 //! - [`subcloud_mode`]: Subcloud mode's map panel and 3D view.
@@ -34,6 +37,7 @@ mod commands;
 mod connectors;
 mod export_ui;
 mod feed;
+mod layers;
 mod open_ui;
 mod palette;
 mod panels;
@@ -53,56 +57,43 @@ mod tool_strip;
 mod user_config;
 
 use std::mem;
-use std::sync::mpsc::TryRecvError;
 
-use copc_streaming::VoxelKey;
 use eframe::egui;
 
 use crate::cache::{self, Caches};
 use crate::camera::OrbitCamera;
-use crate::cloud::{CloudSlot, LoadError, PerCloud};
+use crate::cloud::{CloudSlot, LayerId, PerCloud};
 use crate::config::Locations;
 use crate::dimensions::{ScalarDimension, ValueRange};
-use crate::format::file_name;
 use crate::heights::{HeightKind, HeightSettings};
-use crate::loader::{Event, Loader};
 use crate::lod::{self, Octree};
 use crate::renderer::{DimensionStyle, PointRenderer};
 use crate::subcloud::{self, Footprint, Subcloud};
 use crate::theme::Theme;
 
-use clouds::{Clouds, CloudsMut};
+use clouds::Clouds;
 use commands::{Command, Keymap};
 use connectors::ConnectorHub;
 use export_ui::{ExportContext, ExportJob, ImageExport, export_ui};
+use layers::{CloudState, Layers};
 use palette::{Palette, PaletteMode};
 use panels::{
-    CloudFacts, Comparison, FILTERS_HINT, Fold, HeightsAction, cloud_summary, diagnostics_ui,
+    CloudFacts, FILTERS_HINT, Fold, HeightsAction, LayersView, cloud_summary, diagnostics_ui,
     filters_ui, folding_section, heights_ui, layers_ui, prop_control, rendering_ui,
     save_defaults_button, section, spinner, status_bar, view_ui,
 };
 use scene::{Scene, Viewports, explore_view};
-use session::Session;
 use settings::Settings;
 use subcloud_mode::{Reframe, SubcloudMode};
 use subcloud_tool::SubcloudTool;
 use survey::Survey;
 use survey_panel::survey_panel;
-use toasts::Severity;
 use user_config::UserConfig;
 
 pub struct ViewerApp {
-    /// The primary cloud (A): the one opened, whose coordinates every view
-    /// is in.
-    state: LoadState,
-    /// A second cloud (B) compared with the primary one, in its coordinates.
-    /// Only ever open while the primary is.
-    compare: CompareState,
-    /// A cloud to compare with the primary one once it's open: from the
-    /// command line, or to open again after the primary is reloaded.
-    compare_on_open: Option<String>,
-    /// Which clouds are shown. Hidden ones choose no nodes and aren't drawn.
-    visible: PerCloud<bool>,
+    /// The open clouds, which is shown (or which two are compared), and the
+    /// frame every view is in.
+    layers: Layers,
     renderer: PointRenderer,
     viewports: Viewports,
     /// The Explore mode camera.
@@ -115,9 +106,11 @@ pub struct ViewerApp {
     /// The subcloud tool picked in Explore mode, if any.
     tool: SubcloudTool,
     export: ImageExport,
-    /// Where the open cloud's heights were read from, as asked.
+    /// Where the heights of clouds opened from now on are read from: as the
+    /// command line said, or as the last Reload in the Z position section.
     heights: HeightSettings,
-    /// The same, as edited in the Z position section until Reload applies it.
+    /// Where the current cloud's heights are read from, as edited in the Z
+    /// position section until Reload applies it.
     heights_draft: HeightSettings,
     /// The UI's colours, fonts and spacing, as applied to the egui context.
     theme: Theme,
@@ -152,10 +145,13 @@ pub(crate) struct DimensionState {
     pub(crate) style: Option<DimensionStyle>,
     /// The range estimated from the values loaded, and their extent.
     pub(crate) values: Option<ValueRange>,
-    /// What `values` was estimated from: the dimension, and the version of
-    /// each shown cloud's sample.
-    estimated_from: Option<(ScalarDimension, PerCloud<Option<u64>>)>,
+    /// What `values` was estimated from: the dimension, and each shown
+    /// cloud and the version of its sample.
+    estimated_from: Option<(ScalarDimension, SampleVersions)>,
 }
+
+/// Each shown cloud of A and B, and the version of its dimension sample.
+type SampleVersions = PerCloud<Option<(LayerId, u64)>>;
 
 /// What the main area shows. Switched from the command palette, by drawing a
 /// subcloud, or by closing it.
@@ -168,82 +164,14 @@ pub(crate) enum Mode {
     Subcloud,
 }
 
-enum LoadState {
-    Idle,
-    /// The loader thread is reading the header and hierarchy.
-    Opening {
-        source: String,
-        loader: Loader,
-    },
-    /// Boxed because a session is much bigger than the other variants.
-    Open(Box<Session>),
-    Failed {
-        source: String,
-        error: String,
-        /// The heights couldn't be found where the settings said.
-        bad_heights: bool,
-    },
-}
-
-/// The cloud compared with the primary one, if any.
-pub(crate) enum CompareState {
-    Closed,
-    /// The loader thread is reading the header and hierarchy.
-    Opening {
-        source: String,
-        loader: Loader,
-    },
-    /// Boxed because a session is much bigger than the other variants.
-    Open(Box<Session>),
-    /// It couldn't be opened. Shown in the Layers section until closed.
-    Failed {
-        source: String,
-        error: String,
-    },
-}
-
-impl CompareState {
-    fn session(&self) -> Option<&Session> {
-        match self {
-            Self::Open(session) => Some(session),
-            _ => None,
-        }
-    }
-
-    /// What's being compared, whether it's opened yet or not.
-    fn source(&self) -> Option<&str> {
-        match self {
-            Self::Closed => None,
-            Self::Opening { source, .. } | Self::Failed { source, .. } => Some(source),
-            Self::Open(session) => Some(&session.info.source),
-        }
-    }
-}
-
-/// The open clouds, if the primary one is open, to change: see
-/// [`ViewerApp::clouds`]. A free function so it borrows only these fields.
-fn clouds_mut<'a>(
-    state: &'a mut LoadState,
-    compare: &'a mut CompareState,
-    visible: PerCloud<bool>,
-) -> Option<CloudsMut<'a>> {
-    let LoadState::Open(a) = state else {
-        return None;
-    };
-    let b = match compare {
-        CompareState::Open(b) => Some(&mut **b),
-        _ => None,
-    };
-    Some(CloudsMut { a, b, visible })
-}
-
 impl ViewerApp {
-    /// `initial_source`, if given, starts loading immediately, and
-    /// `compare_source` is compared with it once it's open. Settings are
-    /// read from the files at `config_locations`, or none if `None`.
+    /// `sources` start opening immediately, the first shown and the others
+    /// opened beside it, and `compare_source` is compared with the first.
+    /// Settings are read from the files at `config_locations`, or none if
+    /// `None`.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        initial_source: Option<String>,
+        sources: Vec<String>,
         compare_source: Option<String>,
         heights: HeightSettings,
         config_locations: Option<Locations>,
@@ -270,10 +198,7 @@ impl ViewerApp {
         let mut palette = Palette::default();
         palette.set_thumbnail_cache(caches.as_ref().map(|caches| caches.thumbnails.clone()));
         let mut app = Self {
-            state: LoadState::Idle,
-            compare: CompareState::Closed,
-            compare_on_open: None,
-            visible: PerCloud::both(true),
+            layers: Layers::default(),
             renderer,
             viewports,
             mode: Mode::Explore,
@@ -297,80 +222,27 @@ impl ViewerApp {
             dimension: DimensionState::default(),
         };
         app.load_user_config(&cc.egui_ctx);
-        if let Some(source) = initial_source.as_deref().and_then(open_ui::clean_source) {
-            app.start_loading(&cc.egui_ctx, source);
-            app.compare_on_open = compare_source.as_deref().and_then(open_ui::clean_source);
+        let mut sources = sources
+            .iter()
+            .filter_map(|source| open_ui::clean_source(source));
+        if let Some(first) = sources.next() {
+            app.open_source(first);
+            app.open_in_background(sources);
+            if let Some(compare) = compare_source.as_deref().and_then(open_ui::clean_source) {
+                app.compare_with_source(compare);
+            }
         }
         Ok(app)
     }
 
-    /// Opens `source` as the primary cloud, closing whatever was open,
-    /// the compared cloud included.
-    fn start_loading(&mut self, ctx: &egui::Context, source: String) {
-        self.heights_draft = self.heights.clone();
-        self.palette.remember(&source);
-        let loader = Loader::spawn(source.clone(), self.heights.clone(), ctx.clone());
-        // Replacing the state drops any previous loader, which stops its thread.
-        self.state = LoadState::Opening { source, loader };
-        self.compare = CompareState::Closed;
-        self.compare_on_open = None;
-        self.visible = PerCloud::both(true);
-        self.renderer.clear_nodes();
-        // A subcloud, or an image's view, is in the old cloud's coordinates.
-        self.subcloud = None;
-        self.tool.cancel();
-        self.mode = Mode::Explore;
-        self.export.job = None;
-    }
-
-    /// Opens `source` to compare with the primary cloud, in its coordinates,
-    /// replacing any cloud compared already. Its heights are read from where
-    /// the primary's were.
-    fn start_comparing(&mut self, ctx: &egui::Context, source: String) {
-        let LoadState::Open(primary) = &self.state else {
-            return;
-        };
-        let origin = primary.info.origin;
-        self.palette.remember(&source);
-        let loader =
-            Loader::spawn_in_frame(source.clone(), self.heights.clone(), ctx.clone(), origin);
-        self.compare = CompareState::Opening { source, loader };
-        self.visible.b = true;
-        self.renderer.clear_cloud(CloudSlot::B);
-    }
-
-    /// Closes the compared cloud, or stops opening it.
-    fn close_comparison(&mut self) {
-        self.compare = CompareState::Closed;
-        self.visible.b = true;
-        self.renderer.clear_cloud(CloudSlot::B);
-        self.fit_map_to_clouds();
-    }
-
-    /// The open clouds, once the primary one is open.
+    /// The clouds drawn, once the current one is open.
     pub(crate) fn clouds(&self) -> Option<Clouds<'_>> {
-        let LoadState::Open(a) = &self.state else {
-            return None;
-        };
-        Some(Clouds {
-            a,
-            b: self.compare.session(),
-            visible: self.visible,
-        })
+        self.layers.clouds()
     }
 
     /// Applies whatever the loader threads have sent since the last frame.
     fn poll_loader(&mut self, ctx: &egui::Context) {
-        self.poll_primary();
-        if matches!(self.state, LoadState::Open(_)) {
-            if let Some(source) = self.compare_on_open.take() {
-                self.start_comparing(ctx, source);
-            }
-            self.poll_comparison();
-        } else if !matches!(self.compare, CompareState::Closed) {
-            // It's in the primary cloud's coordinates, which are gone.
-            self.close_comparison();
-        }
+        self.poll_layers(ctx);
         // The shown heights' range grows as nodes arrive.
         if let Some(clouds) = self.clouds() {
             let (min, max) = clouds.bounds();
@@ -396,7 +268,7 @@ impl ViewerApp {
         let wanted = self
             .clouds()
             .and_then(|clouds| clouds.dimension(&self.settings.view));
-        if let Some(mut clouds) = clouds_mut(&mut self.state, &mut self.compare, self.visible) {
+        if let Some(mut clouds) = self.layers.clouds_mut() {
             clouds.decode(wanted.as_ref(), &self.settings.view.filters);
         }
         let (Some(dimension), Some(clouds)) = (wanted, self.clouds()) else {
@@ -417,123 +289,6 @@ impl ViewerApp {
             .unwrap_or([0.0, 1.0]);
         self.dimension.style = Some(DimensionStyle { dimension, range });
     }
-
-    fn poll_primary(&mut self) {
-        // Take the state out (leaving `Idle` behind) so the match owns it and
-        // can move the loader into the next state, then put the result back.
-        self.state = match mem::replace(&mut self.state, LoadState::Idle) {
-            LoadState::Opening { source, loader } => self.poll_opening(source, loader),
-            LoadState::Open(mut session) => match session.receive(&mut self.renderer) {
-                Ok(()) => {
-                    let (min, max) = session.octree.bounds();
-                    let root_loaded = session
-                        .octree
-                        .known_heights(session.shown)
-                        .contains_key(&VoxelKey::ROOT);
-                    if session.frame_on_root && root_loaded {
-                        session.frame_on_root = false;
-                        self.camera.frame_bounds(min, max);
-                    }
-                    LoadState::Open(session)
-                }
-                Err(error) => LoadState::Failed {
-                    source: session.info.source.clone(),
-                    error,
-                    bad_heights: false,
-                },
-            },
-            other => other,
-        };
-    }
-
-    fn poll_opening(&mut self, source: String, loader: Loader) -> LoadState {
-        match loader.try_recv() {
-            Ok(Event::Opened(opened)) => {
-                let session = Session::new(loader, *opened, CloudSlot::A);
-                let (min, max) = session.octree.bounds();
-                self.renderer
-                    .set_octree_shape(CloudSlot::A, session.octree.shape());
-                self.camera.frame_bounds(min, max);
-                LoadState::Open(Box::new(session))
-            }
-            Ok(Event::Failed(error)) => LoadState::Failed {
-                source,
-                bad_heights: matches!(error, LoadError::Heights(_)),
-                error: error.to_string(),
-            },
-            // Node events only come after `Opened`, once the UI asks for nodes.
-            Ok(Event::Fetching(_) | Event::Node { .. }) | Err(TryRecvError::Empty) => {
-                LoadState::Opening { source, loader }
-            }
-            Err(TryRecvError::Disconnected) => LoadState::Failed {
-                source,
-                error: "the loader thread crashed".to_owned(),
-                bad_heights: false,
-            },
-        }
-    }
-
-    fn poll_comparison(&mut self) {
-        let opening = matches!(self.compare, CompareState::Opening { .. });
-        self.compare = match mem::replace(&mut self.compare, CompareState::Closed) {
-            CompareState::Opening { source, loader } => {
-                self.poll_comparison_opening(source, loader)
-            }
-            CompareState::Open(mut session) => match session.receive(&mut self.renderer) {
-                Ok(()) => CompareState::Open(session),
-                Err(error) => {
-                    self.renderer.clear_cloud(CloudSlot::B);
-                    CompareState::Failed {
-                        source: session.info.source.clone(),
-                        error,
-                    }
-                }
-            },
-            other => other,
-        };
-        if opening && self.compare.session().is_some() {
-            self.fit_map_to_clouds();
-        }
-    }
-
-    fn poll_comparison_opening(&mut self, source: String, loader: Loader) -> CompareState {
-        match loader.try_recv() {
-            Ok(Event::Opened(opened)) => {
-                let mut session = Session::new(loader, *opened, CloudSlot::B);
-                // The camera is framed on the primary cloud.
-                session.frame_on_root = false;
-                if let LoadState::Open(primary) = &self.state {
-                    session.show_height(session.height_like(primary.shown));
-                    if !primary.info.overlaps_xy(&session.info) {
-                        self.user_config.messages.push(
-                            Severity::Warn,
-                            format!(
-                                "{} and {} don't overlap, so they may not be in the same \
-                                 coordinate system",
-                                file_name(&primary.info.source),
-                                file_name(&session.info.source),
-                            ),
-                        );
-                    }
-                }
-                self.renderer
-                    .set_octree_shape(CloudSlot::B, session.octree.shape());
-                CompareState::Open(Box::new(session))
-            }
-            Ok(Event::Failed(error)) => CompareState::Failed {
-                source,
-                error: error.to_string(),
-            },
-            Ok(Event::Fetching(_) | Event::Node { .. }) | Err(TryRecvError::Empty) => {
-                CompareState::Opening { source, loader }
-            }
-            Err(TryRecvError::Disconnected) => CompareState::Failed {
-                source,
-                error: "the loader thread crashed".to_owned(),
-            },
-        }
-    }
-
     /// Keeps the subcloud map's bounds on the clouds shown.
     fn fit_map_to_clouds(&mut self) {
         let Some(bounds) = self.clouds().map(|clouds| clouds.bounds()) else {
@@ -556,8 +311,9 @@ impl ViewerApp {
     /// Whether `command` can do anything right now. A command palette can
     /// grey out the rest.
     pub(crate) fn can_run(&self, command: &Command) -> bool {
-        let is_open = matches!(self.state, LoadState::Open(_));
-        let comparing = !matches!(self.compare, CompareState::Closed);
+        let is_open = self.layers.current_session().is_some();
+        let comparing = self.layers.compared().is_some();
+        let several = self.layers.open_count() > 1;
         match command {
             Command::OpenSource(_)
             | Command::OpenFileDialog
@@ -584,16 +340,31 @@ impl ViewerApp {
             Command::ClearFilters => !self.settings.view.filters.is_empty(),
             Command::ZoomToPoint(at) => is_open && self.survey.point(*at).is_some(),
             Command::SaveImage => {
-                is_open && !self.export.is_busy() && (self.visible.a || self.visible.b)
+                !self.export.is_busy()
+                    && self
+                        .clouds()
+                        .is_some_and(|clouds| clouds.shown().next().is_some())
             }
             Command::CompareSource(_) | Command::CompareWithFile | Command::CompareWithUrl => {
                 is_open
             }
             Command::CloseComparison => comparing,
             Command::ToggleLayer(CloudSlot::A) => is_open,
-            Command::ToggleLayer(CloudSlot::B) => self.compare.session().is_some(),
+            Command::ToggleLayer(CloudSlot::B) => self.clouds().is_some_and(|c| c.b.is_some()),
+            Command::ShowLayer(id) => self.layers.session(*id).is_some(),
+            Command::NextLayer | Command::PreviousLayer | Command::PickLayer => {
+                is_open && several
+            }
+            Command::CloseLayer(id) => self.layers.get(*id).is_some(),
+            Command::CloseCurrentLayer => self.layers.current().is_some(),
+            Command::ComparePair(pair) => {
+                pair.a != pair.b
+                    && self.layers.session(pair.a).is_some()
+                    && self.layers.get(pair.b).is_some()
+            }
+            Command::PickComparison => is_open && several,
             // The command line always draws A, and B only with it.
-            Command::CopyCommandLine => is_open && self.visible.a,
+            Command::CopyCommandLine => is_open && self.layers.visible.a,
             // There's nothing to return to until a subcloud has been drawn.
             Command::SetMode(Mode::Subcloud) => is_open && self.subcloud.is_some(),
             Command::CancelSubcloudTool => self.tool.is_active(),
@@ -605,8 +376,9 @@ impl ViewerApp {
             | Command::ToggleProjection
             | Command::ResetView => is_open,
             Command::RetryFailedNodes => self
-                .clouds()
-                .is_some_and(|clouds| clouds.all().any(|session| !session.failed.is_empty())),
+                .layers
+                .sessions()
+                .any(|session| !session.failed.is_empty()),
         }
     }
 
@@ -619,7 +391,7 @@ impl ViewerApp {
         match command {
             Command::OpenSource(source) => {
                 if let Some(source) = open_ui::clean_source(&source) {
-                    self.start_loading(ctx, source);
+                    self.open_source(source);
                 }
             }
             Command::OpenFileDialog => {
@@ -631,7 +403,7 @@ impl ViewerApp {
             Command::BrowseSources => self.browse_sources(),
             Command::CompareSource(source) => {
                 if let Some(source) = open_ui::clean_source(&source) {
-                    self.start_comparing(ctx, source);
+                    self.compare_with_source(source);
                 }
             }
             Command::CompareWithFile => {
@@ -642,9 +414,22 @@ impl ViewerApp {
             Command::CompareWithUrl => self.palette.ask(palette::COMPARE_URL_PROMPT),
             Command::CloseComparison => self.close_comparison(),
             Command::ToggleLayer(slot) => {
-                self.visible[slot] = !self.visible[slot];
+                let visible = &mut self.layers.visible;
+                visible[slot] = !visible[slot];
                 self.fit_map_to_clouds();
             }
+            Command::ShowLayer(id) => self.show_layer(id),
+            Command::NextLayer => self.step_layer(1),
+            Command::PreviousLayer => self.step_layer(-1),
+            Command::PickLayer => self.pick_layer(),
+            Command::CloseLayer(id) => self.close_layer(id),
+            Command::CloseCurrentLayer => {
+                if let Some(id) = self.layers.current() {
+                    self.close_layer(id);
+                }
+            }
+            Command::ComparePair(pair) => self.compare_pair(pair),
+            Command::PickComparison => self.pick_comparison(),
             Command::SetMode(mode) => {
                 self.mode = mode;
                 self.tool.cancel();
@@ -687,10 +472,7 @@ impl ViewerApp {
             Command::SaveImage => self.save_image(ctx),
             Command::CopyCommandLine => self.copy_render_command(ctx),
             Command::RetryFailedNodes => {
-                if let LoadState::Open(session) = &mut self.state {
-                    session.retry_failed();
-                }
-                if let CompareState::Open(session) = &mut self.compare {
+                for session in self.layers.sessions_mut() {
                     session.retry_failed();
                 }
             }
@@ -735,24 +517,18 @@ impl ViewerApp {
 
     /// The cloud's settings, docked on the right like an inspector.
     fn settings_panel(&mut self, ui: &mut egui::Ui) -> Option<HeightsAction> {
-        let LoadState::Open(session) = &self.state else {
-            return None;
-        };
-        let clouds = Clouds {
-            a: session,
-            b: self.compare.session(),
-            visible: self.visible,
-        };
+        let can_copy = self.can_run(&Command::CopyCommandLine);
+        let clouds = self.layers.clouds()?;
+        let session = clouds.a;
+        let applied_heights = &self.layers.current_cloud()?.heights;
         // The Layers section shows once a second cloud is opened, so the
         // panel is just as it was for one cloud.
-        let comparison = match &self.compare {
-            CompareState::Closed => None,
-            CompareState::Opening { source, .. } => Some(Comparison::Opening { source }),
-            CompareState::Open(b) => Some(Comparison::Open(&b.info)),
-            CompareState::Failed { source, error } => Some(Comparison::Failed { source, error }),
-        };
+        let layers_view = (self.layers.len() > 1).then(|| LayersView {
+            rows: self.layers.rows(),
+            comparing: self.layers.compared().is_some(),
+            visible: self.layers.visible,
+        });
         let in_subcloud = self.mode == Mode::Subcloud;
-        let can_copy = self.can_run(&Command::CopyCommandLine);
         // The view controls act on whichever 3D view is showing.
         let camera = match (self.mode, &mut self.subcloud) {
             (Mode::Subcloud, Some(subcloud_mode)) => &mut subcloud_mode.camera,
@@ -764,7 +540,6 @@ impl ViewerApp {
             in_subcloud,
             can_copy,
         };
-        let visible = self.visible;
         let theme = &self.theme;
         let dimension = &self.dimension;
         let settings = &mut self.settings;
@@ -787,10 +562,10 @@ impl ViewerApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         section(ui, theme, |ui| cloud_summary(ui, &session.info));
-                        if let Some(comparison) = &comparison {
+                        if let Some(layers_view) = &layers_view {
                             let layers = Fold::new("layers", "Layers").default_open(true);
                             folding_section(ui, theme, layers, |ui| {
-                                layers_ui(ui, theme, &session.info, comparison, visible, commands);
+                                layers_ui(ui, theme, layers_view, commands);
                             });
                         }
                         let cloud = CloudFacts::of(clouds, dimension);
@@ -819,7 +594,7 @@ impl ViewerApp {
                         });
                         let z_position = Fold::new("z_position", "Z position");
                         heights_action = folding_section(ui, theme, z_position, |ui| {
-                            heights_ui(ui, session, &mut self.heights_draft, &self.heights)
+                            heights_ui(ui, session, &mut self.heights_draft, applied_heights)
                         })
                         .body
                         .flatten();
@@ -896,23 +671,16 @@ impl eframe::App for ViewerApp {
             .resizable(false)
             .exact_size(self.theme.status_bar_height())
             .show(ui, |ui| {
-                status_bar(
-                    ui,
-                    &self.state,
-                    &self.compare,
-                    self.clouds(),
-                    &self.renderer,
-                    &self.theme,
-                    &mut asked,
-                );
+                status_bar(ui, &self.layers, &self.renderer, &self.theme, &mut asked);
             });
         self.pending.extend(asked);
 
         // Subcloud mode's map. Side panels have to be laid out before the
         // central panel, but the map is only drawn after it, once the nodes
         // for both views have been chosen.
-        let map_frame = match (&self.state, self.mode, &mut self.subcloud) {
-            (LoadState::Open(_), Mode::Subcloud, Some(subcloud_mode)) => {
+        let is_open = self.layers.current_session().is_some();
+        let map_frame = match (is_open, self.mode, &mut self.subcloud) {
+            (true, Mode::Subcloud, Some(subcloud_mode)) => {
                 let panel = egui::Panel::left("subcloud_map")
                     .frame(self.theme.panel_frame())
                     .show_separator_line(false)
@@ -929,7 +697,6 @@ impl eframe::App for ViewerApp {
 
         let heights_action = self.settings_panel(ui);
         // Under the 3D view only, between the side panels.
-        let is_open = matches!(self.state, LoadState::Open(_));
         self.survey.panel_height = survey_panel(
             ui,
             &self.theme,
@@ -944,82 +711,79 @@ impl eframe::App for ViewerApp {
             width as f32 / height as f32
         });
 
-        let mut retry_with_auto_heights = None;
+        let mut retry_with_auto_heights = false;
         let mut drawn = None;
         // The 3D view fills its panel edge to edge, keeping only the gap
         // between panels; the text states are padded.
-        let frame = match self.state {
-            LoadState::Open(_) => egui::Frame::NONE.outer_margin(self.theme.panel_outer_margin()),
+        let shown = Shown::of(&self.layers);
+        let frame = match shown {
+            Shown::View => egui::Frame::NONE.outer_margin(self.theme.panel_outer_margin()),
             _ => self.theme.panel_frame().fill(self.theme.colors.viewport),
         };
-        let visible = self.visible;
-        let central =
-            egui::CentralPanel::default()
-                .frame(frame)
-                .show(ui, |ui| match &mut self.state {
-                    // Blank: the menu bar opens a cloud.
-                    LoadState::Idle => {}
-                    LoadState::Opening { source, .. } => {
-                        ui.horizontal(|ui| {
-                            spinner(ui, &self.theme, self.theme.fonts.body_size);
-                            ui.label(format!("Loading {source}"));
-                        });
-                    }
-                    state @ LoadState::Open(_) => {
-                        let clouds = clouds_mut(state, &mut self.compare, visible)
-                            .expect("the primary cloud is open");
-                        let mut scene = Scene {
-                            renderer: &mut self.renderer,
-                            viewports: &mut self.viewports,
-                            clouds,
-                            settings: &self.settings.view,
-                            map_style: &self.settings.map,
-                            diagnostics: &self.settings.diagnostics,
-                            export_view: export_view.as_ref(),
-                            image_aspect,
-                            theme: &self.theme,
-                            survey: &mut self.survey,
-                            dimension: self.dimension.style.as_ref(),
-                        };
-                        match (self.mode, &mut self.subcloud) {
-                            (Mode::Subcloud, Some(subcloud_mode)) => {
-                                subcloud_mode.view(ui, &mut scene, map_frame);
-                            }
-                            _ => {
-                                drawn = explore_view(
-                                    ui,
-                                    &mut scene,
-                                    &mut self.camera,
-                                    &mut self.tool,
-                                    &mut self.pending,
-                                );
-                            }
+        let central = egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| match &shown {
+                // Blank: the menu bar opens a cloud.
+                Shown::Nothing => {}
+                Shown::Opening(source) => {
+                    ui.horizontal(|ui| {
+                        spinner(ui, &self.theme, self.theme.fonts.body_size);
+                        ui.label(format!("Loading {source}"));
+                    });
+                }
+                Shown::View => {
+                    let clouds = self.layers.clouds_mut().expect("the current cloud is open");
+                    let mut scene = Scene {
+                        renderer: &mut self.renderer,
+                        viewports: &mut self.viewports,
+                        clouds,
+                        settings: &self.settings.view,
+                        map_style: &self.settings.map,
+                        diagnostics: &self.settings.diagnostics,
+                        export_view: export_view.as_ref(),
+                        image_aspect,
+                        theme: &self.theme,
+                        survey: &mut self.survey,
+                        dimension: self.dimension.style.as_ref(),
+                    };
+                    match (self.mode, &mut self.subcloud) {
+                        (Mode::Subcloud, Some(subcloud_mode)) => {
+                            subcloud_mode.view(ui, &mut scene, map_frame);
+                        }
+                        _ => {
+                            drawn = explore_view(
+                                ui,
+                                &mut scene,
+                                &mut self.camera,
+                                &mut self.tool,
+                                &mut self.pending,
+                            );
                         }
                     }
-                    LoadState::Failed {
-                        source,
-                        error,
-                        bad_heights,
-                    } => {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            format!("Failed to load {source}"),
-                        );
-                        ui.label(error.as_str());
-                        if *bad_heights && ui.button("Open with automatic heights").clicked() {
-                            retry_with_auto_heights = Some(source.clone());
-                        }
+                }
+                Shown::Failed {
+                    source,
+                    error,
+                    bad_heights,
+                } => {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("Failed to load {source}"),
+                    );
+                    ui.label(error.as_str());
+                    if *bad_heights && ui.button("Open with automatic heights").clicked() {
+                        retry_with_auto_heights = true;
                     }
-                });
+                }
+            });
         if let Some(subcloud) = drawn {
             self.open_subcloud(subcloud);
         }
-        if let Some(source) = retry_with_auto_heights {
-            self.heights = HeightSettings::default();
-            self.start_loading(ui.ctx(), source);
+        if retry_with_auto_heights {
+            self.reload_current(HeightSettings::default());
         }
 
-        if matches!(self.state, LoadState::Open(_)) {
+        if self.layers.current_session().is_some() {
             let pixels_per_point = ui.ctx().pixels_per_point();
             // The panel's rect includes the gap kept around the view.
             let view_rect = central.response.rect - self.theme.panel_outer_margin();
@@ -1034,17 +798,7 @@ impl eframe::App for ViewerApp {
 
         match heights_action {
             Some(HeightsAction::Show(kind)) => self.show_height(kind),
-            Some(HeightsAction::Reload) => {
-                if let LoadState::Open(session) = &self.state {
-                    let source = session.info.source.clone();
-                    // It's in the primary cloud's coordinates, so it's
-                    // opened again too, with the new heights.
-                    let compared = self.compare.source().map(str::to_owned);
-                    self.heights = self.heights_draft.clone();
-                    self.start_loading(ui.ctx(), source);
-                    self.compare_on_open = compared;
-                }
-            }
+            Some(HeightsAction::Reload) => self.reload_current(self.heights_draft.clone()),
             None => {}
         }
 
@@ -1098,7 +852,7 @@ impl ViewerApp {
     /// Switches the points to `kind` heights, moving each camera to follow.
     /// The compared cloud switches too, if it has that height.
     fn show_height(&mut self, kind: HeightKind) {
-        let LoadState::Open(session) = &mut self.state else {
+        let Some(session) = self.layers.current_session_mut() else {
             return;
         };
         let from = session.shown;
@@ -1107,12 +861,46 @@ impl ViewerApp {
             follow_height(&mut subcloud_mode.camera, &session.octree, from, kind);
         }
         session.show_height(kind);
-        if let CompareState::Open(compared) = &mut self.compare {
+        if let Some(compared) = self.layers.compared()
+            && let Some(compared) = self.layers.session_mut(compared)
+        {
             compared.show_height(compared.height_like(kind));
         }
         self.fit_map_to_clouds();
         // Its camera was placed for the other height.
         self.export.job = None;
+    }
+}
+
+/// What the main area shows, from the current cloud.
+enum Shown {
+    /// No cloud is open: the menu bar opens one.
+    Nothing,
+    /// The current cloud is being opened, from this source.
+    Opening(String),
+    /// The 3D view of the clouds drawn.
+    View,
+    Failed {
+        source: String,
+        error: String,
+        bad_heights: bool,
+    },
+}
+
+impl Shown {
+    fn of(layers: &Layers) -> Self {
+        let Some(cloud) = layers.current_cloud() else {
+            return Self::Nothing;
+        };
+        match &cloud.state {
+            CloudState::Waiting | CloudState::Opening(_) => Self::Opening(cloud.source.clone()),
+            CloudState::Open(_) => Self::View,
+            CloudState::Failed { error, bad_heights } => Self::Failed {
+                source: cloud.source.clone(),
+                error: error.clone(),
+                bad_heights: *bad_heights,
+            },
+        }
     }
 }
 

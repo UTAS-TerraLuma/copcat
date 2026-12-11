@@ -14,7 +14,7 @@ use eframe::egui_wgpu::wgpu;
 
 use crate::camera::{OrbitCamera, Projection, ViewPreset};
 use crate::classification::ClassMask;
-use crate::cloud::{CloudInfo, CloudSlot, NodeId, PerCloud};
+use crate::cloud::{CloudInfo, LayerId, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
 use crate::dimensions::{self, DimensionSamples, ScalarDimension};
 use crate::filter::{self, FilterDimension, MAX_FILTERS, PointFilter};
@@ -398,6 +398,8 @@ impl StyleArgs {
             }),
             // Read from the files, once they're open: see `find_filters`.
             filters: Vec::new(),
+            // Given once the clouds are open.
+            clouds: PerCloud::both(LayerId(0)),
         }
     }
 
@@ -603,7 +605,7 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
         args.heights.clone(),
         egui::Context::default(),
     );
-    let mut a = CloudLoader::open(loader, CloudSlot::A)?;
+    let mut a = CloudLoader::open(loader, LayerId(0))?;
     let height = args.style.z.unwrap_or_else(|| a.info.default_height());
     if a.info.heights[height].is_none() {
         return Err(format!("the file has no {}", height.label().to_lowercase()));
@@ -616,7 +618,7 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
                 egui::Context::default(),
                 a.info.origin,
             );
-            Some(CloudLoader::open(loader, CloudSlot::B)?)
+            Some(CloudLoader::open(loader, LayerId(1))?)
         }
         None => None,
     };
@@ -652,12 +654,7 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
                 cloud.failed
             );
         }
-        ids.extend(
-            selection
-                .keys
-                .iter()
-                .map(|key| NodeId::new(cloud.slot, *key)),
-        );
+        ids.extend(selection.keys.iter().map(|key| NodeId::new(cloud.id, *key)));
         points += selection.points;
     }
     let bounds: Vec<(glam::Vec3, glam::Vec3)> = std::iter::once(&a)
@@ -697,6 +694,10 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
     let a_color = a.point_color(&args.style);
     let style = PointStyle {
         filters,
+        clouds: PerCloud {
+            a: a.id,
+            b: b.as_ref().map_or(a.id, |b| b.id),
+        },
         ..args.style.point_style(
             PerCloud {
                 a: a_color,
@@ -805,7 +806,8 @@ fn decode(
 /// waiting for each batch.
 struct CloudLoader {
     loader: Loader,
-    slot: CloudSlot,
+    /// What the renderer keeps its nodes by.
+    id: LayerId,
     info: CloudInfo,
     octree: Octree,
     /// The height it's drawn at.
@@ -819,8 +821,8 @@ struct CloudLoader {
 }
 
 impl CloudLoader {
-    /// Waits for `loader` to open its cloud, to draw in `slot`.
-    fn open(loader: Loader, slot: CloudSlot) -> Result<Self, String> {
+    /// Waits for `loader` to open its cloud, to draw as `id`.
+    fn open(loader: Loader, id: LayerId) -> Result<Self, String> {
         let OpenedCloud { info, octree } = match loader.recv() {
             Some(Event::Opened(opened)) => *opened,
             Some(Event::Failed(error)) => return Err(error.to_string()),
@@ -830,7 +832,7 @@ impl CloudLoader {
         let height = info.default_height();
         Ok(Self {
             loader,
-            slot,
+            id,
             info,
             octree,
             height,
@@ -851,7 +853,7 @@ impl CloudLoader {
             self.octree.show_heights(Some(height));
             self.load(&[VoxelKey::ROOT], renderer)?;
         }
-        renderer.set_octree_shape(self.slot, self.octree.shape());
+        renderer.set_octree_shape(self.id, self.octree.shape());
         Ok(())
     }
 
@@ -905,7 +907,7 @@ impl CloudLoader {
                         Ok(node) => {
                             let colors = node.colors.as_deref();
                             self.rgb_is_16_bit |= colors.is_some_and(uses_16_bit_color);
-                            renderer.insert_node(NodeId::new(self.slot, key), &node);
+                            renderer.insert_node(NodeId::new(self.id, key), &node);
                             if let Some(scalar) = &node.scalar {
                                 self.samples.record(key, scalar);
                             }

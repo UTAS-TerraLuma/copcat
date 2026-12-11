@@ -20,7 +20,7 @@ use super::panels::{NumberField, prop_control, prop_row};
 use super::scene::point_style;
 use super::session::Session;
 use super::settings::{ColorMode, ExportSettings, PointSizeMode, ViewSettings};
-use super::{LoadState, Mode, ViewerApp, clouds_mut};
+use super::{Mode, ViewerApp};
 
 /// The image being saved. Its size is in [`ExportSettings`].
 #[derive(Default)]
@@ -68,7 +68,7 @@ impl ViewerApp {
     /// load. Blocks until the dialog closes, which is fine: nothing else can
     /// be clicked meanwhile anyway.
     pub(crate) fn save_image(&mut self, ctx: &egui::Context) {
-        if !matches!(self.state, LoadState::Open(_)) {
+        if self.layers.current_session().is_none() {
             return;
         }
         let path = rfd::FileDialog::new()
@@ -98,7 +98,7 @@ impl ViewerApp {
         let size = self.settings.export.size;
         let view_size_px = self.view_size_px;
         let camera = framed_camera(self.active_camera(), view_size_px, size);
-        let Some(clouds) = self.clouds() else {
+        let (Some(clouds), Some(current)) = (self.clouds(), self.layers.current_cloud()) else {
             return;
         };
         // Only what's on screen: B if it's shown with A.
@@ -111,7 +111,7 @@ impl ViewerApp {
             },
             &self.settings.view,
             dimension,
-            &self.heights,
+            &current.heights,
             &camera,
             size,
             ctx.pixels_per_point(),
@@ -132,7 +132,7 @@ impl ViewerApp {
     /// reports when the PNG has been written. It shows the clouds shown.
     pub(crate) fn finish_export(&mut self, ctx: &egui::Context) {
         let export = &mut self.export;
-        if let Some(mut clouds) = clouds_mut(&mut self.state, &mut self.compare, self.visible)
+        if let Some(mut clouds) = self.layers.clouds_mut()
             && let Some((done, total)) = clouds.as_ref().export_progress(&self.renderer)
             && done == total
             && let Some(job) = export.job.take()

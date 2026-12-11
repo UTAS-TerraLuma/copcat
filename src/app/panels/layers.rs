@@ -1,10 +1,10 @@
-//! The Layers section: the primary cloud and the one compared with it, each
-//! shown or hidden, and the comparison cloud while it opens or if it
+//! The Layers section: every open cloud, which one is shown, or which two
+//! are compared (each shown or hidden), and those still opening or that
 //! failed to.
 
 use eframe::egui;
 
-use crate::cloud::{CloudInfo, CloudSlot, PerCloud};
+use crate::cloud::{CloudSlot, LayerId, PerCloud};
 use crate::format::{file_name, format_count};
 use crate::theme::Theme;
 
@@ -12,93 +12,189 @@ use super::status::spinner;
 use crate::app::commands::Command;
 use crate::app::tool_strip::{Icon, icon_button};
 
-/// Where the comparison cloud is up to, as the Layers section shows it.
-pub(crate) enum Comparison<'a> {
-    Opening { source: &'a str },
-    Open(&'a CloudInfo),
-    Failed { source: &'a str, error: &'a str },
+/// What the Layers section lists.
+pub(crate) struct LayersView<'a> {
+    /// One per layer, in the order they were opened.
+    pub(crate) rows: Vec<LayerRow<'a>>,
+    /// Whether two clouds are compared, rather than one shown.
+    pub(crate) comparing: bool,
+    /// Which of the two compared are shown.
+    pub(crate) visible: PerCloud<bool>,
 }
 
-/// One row per cloud: a checkbox that shows or hides it, its file name
-/// (the full source on hover) and how many points it has. The comparison
-/// cloud's row has a button that closes it. Pushes what's asked for to
-/// `commands`.
+/// One layer, as the Layers section shows it.
+pub(crate) struct LayerRow<'a> {
+    pub(crate) id: LayerId,
+    /// The path or URL it was opened from.
+    pub(crate) source: &'a str,
+    pub(crate) status: RowStatus<'a>,
+    /// Its part in what's drawn: A for the cloud shown (or the first
+    /// compared), B for the one compared with it, `None` for the rest.
+    pub(crate) role: Option<CloudSlot>,
+}
+
+/// Where a layer is up to.
+pub(crate) enum RowStatus<'a> {
+    Opening,
+    Open { points: u64 },
+    Failed { error: &'a str },
+}
+
+/// One row per layer, each with its file name (the full source on hover),
+/// how many points it has and an X that closes it, and below them, while
+/// comparing, a button that stops comparing. Showing one cloud, each row's
+/// radio button shows it and Compare compares the shown cloud with it.
+/// Comparing, A's and B's rows have a checkbox that shows or hides them,
+/// and the others have buttons that compare them as A or B instead. Pushes
+/// what's asked for to `commands`.
 pub(crate) fn layers_ui(
     ui: &mut egui::Ui,
     theme: &Theme,
-    primary: &CloudInfo,
-    comparison: &Comparison<'_>,
-    visible: PerCloud<bool>,
+    view: &LayersView<'_>,
     commands: &mut Vec<Command>,
 ) {
-    layer_row(ui, theme, CloudSlot::A, visible.a, primary, commands);
-    match *comparison {
-        Comparison::Open(info) => layer_row(ui, theme, CloudSlot::B, visible.b, info, commands),
-        Comparison::Opening { source } => {
-            ui.horizontal(|ui| {
-                spinner(ui, theme, theme.fonts.body_size);
-                right_to_left(ui, |ui| {
-                    close_button(ui, theme, commands);
-                    rest_left_to_right(ui, |ui| {
-                        let opening = format!("Opening {}", file_name(source));
-                        ui.add(egui::Label::new(opening).truncate())
-                            .on_hover_text(source);
-                    });
-                });
-            });
-        }
-        Comparison::Failed { source, error } => {
-            ui.horizontal(|ui| {
-                ui.label(CloudSlot::B.label());
-                right_to_left(ui, |ui| {
-                    close_button(ui, theme, commands);
-                    rest_left_to_right(ui, |ui| {
-                        let failed = format!("Failed to open {}", file_name(source));
-                        ui.add(egui::Label::new(failed).truncate())
-                            .on_hover_text(source);
-                    });
-                });
-            });
+    let current = view
+        .rows
+        .iter()
+        .find(|row| row.role == Some(CloudSlot::A))
+        .map(|row| row.id);
+    let compared = view
+        .rows
+        .iter()
+        .find(|row| row.role == Some(CloudSlot::B))
+        .map(|row| row.id);
+    for row in &view.rows {
+        layer_row(ui, theme, view, row, current, compared, commands);
+        if let RowStatus::Failed { error } = row.status {
             ui.add(egui::Label::new(egui::RichText::new(error).color(theme.colors.error)).wrap());
+        }
+    }
+    if view.comparing {
+        let close = Command::CloseComparison;
+        if ui
+            .button(close.title())
+            .on_hover_text("Stop comparing, and show A alone")
+            .clicked()
+        {
+            commands.push(close);
         }
     }
 }
 
-/// The row for the open cloud in `slot`, described by `info`.
+/// The row for one layer.
 fn layer_row(
     ui: &mut egui::Ui,
     theme: &Theme,
-    slot: CloudSlot,
-    visible: bool,
-    info: &CloudInfo,
+    view: &LayersView<'_>,
+    row: &LayerRow<'_>,
+    current: Option<LayerId>,
+    compared: Option<LayerId>,
     commands: &mut Vec<Command>,
 ) {
+    let name = file_name(row.source);
+    let open = matches!(row.status, RowStatus::Open { .. });
     ui.horizontal(|ui| {
-        let mut shown = visible;
-        let toggle = Command::ToggleLayer(slot);
-        if ui
-            .checkbox(&mut shown, slot.label())
-            .on_hover_text(toggle.title())
-            .changed()
-        {
-            commands.push(toggle);
-        }
         right_to_left(ui, |ui| {
-            if slot == CloudSlot::B {
-                close_button(ui, theme, commands);
-            } else {
-                // Where B's close button is, so the counts line up.
-                let side = ui.spacing().interact_size.y;
-                ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+            close_button(ui, theme, row.id, name, commands);
+            if let RowStatus::Open { points } = row.status {
+                ui.label(egui::RichText::new(format_count(points)).weak())
+                    .on_hover_text("Points in the file");
             }
-            ui.label(egui::RichText::new(format_count(info.total_points)).weak())
-                .on_hover_text("Points in the file");
+            if !view.comparing
+                && open
+                && row.role.is_none()
+                && let Some(a) = current
+            {
+                let compare = small_button(
+                    ui,
+                    "Compare",
+                    &format!("Compare with {name}"),
+                    "Compare the cloud shown (A) with this one (B)",
+                );
+                if compare.clicked() {
+                    commands.push(Command::ComparePair(PerCloud { a, b: row.id }));
+                }
+            }
             rest_left_to_right(ui, |ui| {
-                ui.add(egui::Label::new(file_name(&info.source)).truncate())
-                    .on_hover_text(&info.source);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                match row.status {
+                    RowStatus::Opening => {
+                        spinner(ui, theme, theme.fonts.body_size);
+                        ui.add(egui::Label::new(format!("Opening {name}")).truncate())
+                            .on_hover_text(row.source);
+                    }
+                    RowStatus::Failed { .. } => {
+                        ui.add(egui::Label::new(format!("Failed to open {name}")).truncate())
+                            .on_hover_text(row.source);
+                    }
+                    RowStatus::Open { .. } if view.comparing => {
+                        compared_row(ui, view, row, name, current, compared, commands);
+                    }
+                    RowStatus::Open { .. } => {
+                        let shown = row.role == Some(CloudSlot::A);
+                        if ui.radio(shown, name).on_hover_text(row.source).clicked() && !shown {
+                            commands.push(Command::ShowLayer(row.id));
+                        }
+                    }
+                }
             });
         });
     });
+}
+
+/// The start of an open cloud's row while comparing: A's and B's
+/// checkboxes, or buttons comparing it as A or B, then its name.
+fn compared_row(
+    ui: &mut egui::Ui,
+    view: &LayersView<'_>,
+    row: &LayerRow<'_>,
+    name: &str,
+    current: Option<LayerId>,
+    compared: Option<LayerId>,
+    commands: &mut Vec<Command>,
+) {
+    match row.role {
+        Some(slot) => {
+            let mut shown = view.visible[slot];
+            let toggle = Command::ToggleLayer(slot);
+            if ui
+                .checkbox(&mut shown, slot.label())
+                .on_hover_text(toggle.title())
+                .changed()
+            {
+                commands.push(toggle);
+            }
+        }
+        None => {
+            if let (Some(a), Some(b)) = (current, compared) {
+                for (slot, pair) in [
+                    (CloudSlot::A, PerCloud { a: row.id, b }),
+                    (CloudSlot::B, PerCloud { a, b: row.id }),
+                ] {
+                    let label = slot.label();
+                    let button = small_button(
+                        ui,
+                        label,
+                        &format!("Compare {name} as {label}"),
+                        &format!("Compare this cloud as {label}, in place of the one that is"),
+                    );
+                    if button.clicked() {
+                        commands.push(Command::ComparePair(pair));
+                    }
+                }
+            }
+        }
+    }
+    ui.add(egui::Label::new(name).truncate())
+        .on_hover_text(row.source);
+}
+
+/// A small text button showing `text`, named `label` for screen readers and
+/// UI tests, with `hover` on hover.
+fn small_button(ui: &mut egui::Ui, text: &str, label: &str, hover: &str) -> egui::Response {
+    let response = ui.add(egui::Button::new(text).small());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.on_hover_text(hover)
 }
 
 /// Lays out what `add` adds from the right edge leftwards.
@@ -112,14 +208,20 @@ fn rest_left_to_right(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), add);
 }
 
-/// A small X that closes the comparison cloud.
-fn close_button(ui: &mut egui::Ui, theme: &Theme, commands: &mut Vec<Command>) {
-    let close = Command::CloseComparison;
+/// A small X that closes the layer `id`, called `name`.
+fn close_button(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    id: LayerId,
+    name: &str,
+    commands: &mut Vec<Command>,
+) {
     let side = ui.spacing().interact_size.y;
-    if icon_button(ui, theme, side, Icon::Close, close.title())
-        .on_hover_text(close.title())
+    let label = format!("Close {name}");
+    if icon_button(ui, theme, side, Icon::Close, &label)
+        .on_hover_text(label.as_str())
         .clicked()
     {
-        commands.push(close);
+        commands.push(Command::CloseLayer(id));
     }
 }
