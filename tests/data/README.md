@@ -84,7 +84,7 @@ fixture's extent, and their values are analytic:
 
 - `dsm-cog.tif`: Float32 heights at 1 m (100 × 60), a COG with 32 × 32 tiles,
   Deflate with the floating-point predictor, and average overviews 50 × 30 and
-  25 × 15. Heights are `ground_z` from `generate_fixture.py` at pixel centres
+  25 × 15 (which GDAL wrote in 128 × 128 tiles). Heights are `ground_z` from `generate_fixture.py` at pixel centres
   (a plane, so bilinear sampling is exact), with nodata -9999 over the
   building's footprint, 12–30, 38–50 m from the south-west corner.
 - `dsm-strips.tif`: the same as a plain striped GeoTIFF (LZW, 8 rows a strip,
