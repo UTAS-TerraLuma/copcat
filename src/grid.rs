@@ -32,7 +32,7 @@ const FADE_IN_PX: f32 = 12.0;
 
 /// How far from level, as the sine of the view's pitch, a view still counts
 /// as level, so the grid stands upright facing it.
-const LEVEL_TOLERANCE: f32 = 1e-3;
+pub(crate) const LEVEL_TOLERANCE: f32 = 1e-3;
 
 /// How to draw the grid in a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
