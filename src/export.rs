@@ -1361,4 +1361,125 @@ mod tests {
     fn parse_xyz_should_reject_two_numbers() {
         assert!(parse_xyz("1,2").is_err());
     }
+
+    /// The fixture loaded for a top view of `size` pixels (orthographic,
+    /// framed on its bounds), with the nodes it draws; `None` (after
+    /// printing SKIPPED) without a GPU, unless one is required.
+    fn top_view_of_fixture(
+        size: [u32; 2],
+    ) -> Option<(PointRenderer, OrbitCamera, Vec<NodeId>, [f64; 3])> {
+        let (device, queue) = match shared_device() {
+            Ok(device) => device,
+            Err(error) => {
+                let required = std::env::var("COPCAT_REQUIRE_GPU").is_ok_and(|v| !v.is_empty());
+                assert!(!required, "COPCAT_REQUIRE_GPU is set: {error}");
+                println!("SKIPPED: {error}");
+                return None;
+            }
+        };
+        let mut renderer = PointRenderer::headless(device, queue);
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture.copc.laz");
+        let loader = Loader::spawn(
+            source.to_owned(),
+            HeightSettings::default(),
+            egui::Context::default(),
+        );
+        let mut cloud = CloudLoader::open(loader, crate::cloud::LayerId(0)).unwrap();
+        cloud.show(HeightKind::Elevation, &mut renderer).unwrap();
+        let (min, max) = cloud.octree.bounds();
+        renderer.set_z_range([min.z, max.z]);
+        let mut camera = OrbitCamera::default();
+        camera.frame_bounds(min, max);
+        camera.set_view(ViewPreset::Top);
+        let view = lod::View::new(&camera, size);
+        let selection = cloud
+            .load_view(&view, &LodSettings::default(), &mut renderer)
+            .unwrap();
+        let ids = selection
+            .keys
+            .iter()
+            .map(|key| NodeId::new(crate::cloud::LayerId(0), *key))
+            .collect();
+        Some((renderer, camera, ids, cloud.info.origin))
+    }
+
+    /// The pixel `world` (east, north) is at in a top view of `size`.
+    fn pixel_of(
+        camera: &OrbitCamera,
+        size: [u32; 2],
+        origin: [f64; 3],
+        world: [f64; 2],
+    ) -> [u32; 2] {
+        let local = glam::Vec3::new(
+            (world[0] - origin[0]) as f32,
+            (world[1] - origin[1]) as f32,
+            0.0,
+        );
+        let ndc = camera
+            .view_projection(size[0] as f32 / size[1] as f32)
+            .project_point3(local);
+        [
+            ((ndc.x + 1.0) * 0.5 * size[0] as f32) as u32,
+            ((1.0 - ndc.y) * 0.5 * size[1] as f32) as u32,
+        ]
+    }
+
+    #[test]
+    fn picking_should_find_the_point_drawn_at_a_pixel_but_not_hidden_ones() {
+        let size = [320, 200];
+        let Some((mut renderer, camera, ids, origin)) = top_view_of_fixture(size) else {
+            return;
+        };
+        let pick = |renderer: &mut PointRenderer, style: &PointStyle, pixel| {
+            let mut viewport = renderer.create_viewport();
+            viewport.request_pick(Some(pixel));
+            renderer
+                .capture(&mut viewport, size, &camera, style, &ids)
+                .unwrap();
+            renderer.finish_picking(&mut viewport);
+            assert!(!viewport.is_picking());
+            viewport.pick().cloned().expect("an answer")
+        };
+        let by_class = |hidden: &[&str]| {
+            let mut flags = vec!["--color", "classification"];
+            for class in hidden {
+                flags.extend(["--hide-class", class]);
+            }
+            let style = parse(&flags);
+            style.point_style(
+                PerCloud::both(PointColor::Classification),
+                PerCloud::both(HeightKind::Elevation),
+                false,
+                None,
+                origin,
+            )
+        };
+
+        // On the building's roof, seen from above: a roof point (class 6),
+        // high up, whose values come back with it.
+        let roof = pixel_of(&camera, size, origin, [500_026.0, 5_400_040.0]);
+        let shown = pick(&mut renderer, &by_class(&[]), roof);
+        assert_eq!(shown.pixel, roof);
+        let hit = shown.hit.expect("the roof is drawn there");
+        let point = hit.point.clone().expect("its values");
+        assert_eq!(point.class, 6);
+        assert!(point.color.is_some(), "the fixture has RGB");
+        // Looking straight down, the pixel is on the point's disc, at its
+        // height, within its radius (about a metre a pixel here) of it.
+        assert!((hit.surface.z - point.position.z).abs() < 0.01, "{hit:?}");
+        assert!(hit.surface.truncate().distance(point.position.truncate()) < 3.0);
+        let world = crate::pick::to_world(point.position, origin);
+        assert!((world[0] - 500_026.0).abs() < 3.0 && (world[1] - 5_400_040.0).abs() < 3.0);
+
+        // With buildings hidden, the ground under the roof, lower down.
+        let hidden = pick(&mut renderer, &by_class(&["6"]), roof);
+        let ground = hidden.hit.expect("the ground under the roof is drawn");
+        let ground_point = ground.point.expect("its values");
+        assert_eq!(ground_point.class, 2);
+        assert!(ground_point.position.z < point.position.z - 2.0);
+
+        // Past the cloud's edge, nothing.
+        let outside = pick(&mut renderer, &by_class(&[]), [0, 0]);
+        assert_eq!(outside.hit, None);
+    }
 }

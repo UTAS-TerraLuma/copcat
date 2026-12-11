@@ -260,6 +260,8 @@ pub(crate) fn prepare(
 /// point's ring and label are always painted, hidden or not. Only those
 /// inside `footprint` if given, as in Subcloud mode. A click on a marker
 /// selects it if `can_select` (not while a subcloud tool has the view).
+/// Returns whether the pointer is on a marker, whose card then shows rather
+/// than the cloud point's under it.
 ///
 /// Markers sit at their file's Z. If a cloud is drawn at height above
 /// ground (`HeightKind::AboveGround`), its points no longer are, so the
@@ -271,10 +273,10 @@ pub(crate) fn show(
     scene: &mut Scene<'_>,
     footprint: Option<Footprint>,
     can_select: bool,
-) {
+) -> bool {
     let survey = &mut *scene.survey;
     if survey.layers.is_empty() {
-        return;
+        return false;
     }
     let viewport = &scene.viewports.main;
     if viewport.is_probing() {
@@ -400,6 +402,7 @@ pub(crate) fn show(
         shapes.push(egui::Shape::galley(pos, galley, theme.colors.text));
     }
     painter.set(area.overlay_slot, egui::Shape::Vec(shapes));
+    hovered.is_some()
 }
 
 pub(crate) fn layer_color([r, g, b]: [u8; 3]) -> Color32 {

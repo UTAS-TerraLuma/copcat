@@ -11,6 +11,7 @@ use crate::theme::Theme;
 
 use super::camera_input::camera_controls;
 use super::commands::Command;
+use super::hover;
 use super::scene::{Scene, ViewArea, show_gizmo};
 use super::session::Views;
 use super::survey_overlay;
@@ -233,7 +234,8 @@ impl SubcloudMode {
         map_frame: Option<MapFrame>,
     ) {
         let area = ViewArea::allocate(ui);
-        let input = camera_controls(ui, &area.response, &mut self.camera, true);
+        let picked = scene.viewports.main.pick();
+        let input = camera_controls(ui, &area.response, &mut self.camera, true, picked);
         if input.reset {
             self.reframe = Some(Reframe::Aim);
         }
@@ -263,6 +265,7 @@ impl SubcloudMode {
             }
         }
         show_gizmo(ui, area.rect, &mut self.camera, scene);
+        hover::request_pick(ui, &area, &mut scene.viewports.main);
 
         let view = lod::View::new(&self.camera, area.size_px).clipped_to(footprint);
         let map_view = map_frame
@@ -277,7 +280,8 @@ impl SubcloudMode {
         scene.clouds.update(scene.renderer, views, &lod);
         let texture_id = scene.render_main(&area, &self.camera, Some(footprint));
         area.paint(ui, texture_id, scene.image_aspect, scene.theme);
-        survey_overlay::show(ui, &area, &self.camera, scene, Some(footprint), true);
+        let on_marker = survey_overlay::show(ui, &area, &self.camera, scene, Some(footprint), true);
+        hover::show_card(ui, &area, &self.camera, scene, on_marker);
 
         if let Some(frame) = map_frame {
             let texture_id =

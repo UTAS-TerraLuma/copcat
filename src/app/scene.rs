@@ -21,6 +21,7 @@ use crate::theme::Theme;
 use super::camera_input::camera_controls;
 use super::clouds::{Clouds, CloudsMut};
 use super::commands::Command;
+use super::hover;
 use super::session::Views;
 use super::settings::{
     DiagnosticsSettings, GridSettings, MapStyleSettings, PointSizeMode, ViewSettings,
@@ -346,15 +347,20 @@ pub(crate) fn explore_view(
     let area = ViewArea::allocate(ui);
     let drawing = tool.is_active();
     let drawn = tool.interact(ui, &area, camera, scene.clouds.as_ref().ground());
-    let input = camera_controls(ui, &area.response, camera, !drawing);
+    let picked = scene.viewports.main.pick();
+    let input = camera_controls(ui, &area.response, camera, !drawing, picked);
     if input.reset {
         let (min, max) = scene.clouds.as_ref().bounds();
         camera.frame_bounds(min, max);
     }
     // A touchpad pinch zooms like scrolling. (So does Ctrl+scroll, which
     // egui reports the same way.)
-    camera.zoom(input.pinch_px);
+    match input.under_pointer {
+        Some(point) => camera.zoom_towards(point, input.pinch_px),
+        None => camera.zoom(input.pinch_px),
+    }
     show_gizmo(ui, area.rect, camera, scene);
+    hover::request_pick(ui, &area, &mut scene.viewports.main);
 
     let view = lod::View::new(camera, area.size_px);
     let views = Views {
@@ -366,9 +372,11 @@ pub(crate) fn explore_view(
     scene.clouds.update(scene.renderer, views, &lod);
     let texture_id = scene.render_main(&area, camera, None);
     area.paint(ui, texture_id, scene.image_aspect, scene.theme);
-    survey_overlay::show(ui, &area, camera, scene, None, !drawing);
+    let on_marker = survey_overlay::show(ui, &area, camera, scene, None, !drawing);
     tool.paint(ui, &area, camera, scene.theme);
     tool_strip(ui, scene.theme, area.rect, tool.picked(), commands);
+    // Not while drawing a subcloud, whose tool shows where the pointer is.
+    hover::show_card(ui, &area, camera, scene, on_marker || drawing);
     drawn
 }
 
