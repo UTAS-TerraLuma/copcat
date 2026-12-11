@@ -10,6 +10,9 @@ use super::commands::{Command, Keymap, SettingsCommand};
 /// dialog can't match as one extension, so it shows every `.laz`.
 const FILE_FILTER: (&str, &[&str]) = ("COPC point cloud (*.copc.laz)", &["laz"]);
 
+/// Rasters, opened as raster layers: see [`super::rasters`].
+const RASTER_FILTER: (&str, &[&str]) = ("GeoTIFF or COG raster (*.tif)", &["tif", "tiff"]);
+
 /// The menu bar along the top of the window: File, for `.copcat` files
 /// still to come, comparing a second cloud, adding survey points and the
 /// settings; Open, which opens a file or URL or browses the data sources;
@@ -169,11 +172,16 @@ fn titled_button(
     ui.add(button)
 }
 
-/// Asks for a COPC file to open, blocking until the dialog closes.
+/// Asks for a COPC file or a raster to open, blocking until the dialog
+/// closes.
 pub(crate) fn pick_file() -> Option<String> {
     let (name, extensions) = FILE_FILTER;
+    let (raster_name, raster_extensions) = RASTER_FILTER;
+    let both = [extensions, raster_extensions].concat();
     rfd::FileDialog::new()
+        .add_filter("Point cloud or raster", &both)
         .add_filter(name, extensions)
+        .add_filter(raster_name, raster_extensions)
         .add_filter("All files", &["*"])
         .pick_file()
         .map(|path| path.display().to_string())

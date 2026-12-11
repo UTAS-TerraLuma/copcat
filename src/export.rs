@@ -5,12 +5,13 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use clap::{Args, ValueEnum};
 use copc_streaming::VoxelKey;
 use eframe::egui;
 use eframe::egui_wgpu::wgpu;
+use glam::Vec3;
 
 use crate::camera::{OrbitCamera, Projection, ViewPreset};
 use crate::classification::ClassMask;
@@ -23,9 +24,13 @@ use crate::grid::{self, GridStyle};
 use crate::heights::{HeightKind, HeightSettings, HeightSource, SourceSetting};
 use crate::loader::{Decode, Event, Loader, OpenedCloud};
 use crate::lod::{self, LodSettings, Octree};
+use crate::raster::Raster;
+use crate::raster_render::{RasterLayerDraw, Sheet, default_sheet_z};
+use crate::raster_stream::{RasterKind, TileLoader};
+use crate::raster_tiles::TileKey;
 use crate::renderer::{
     AdaptiveSize, DEFAULT_FILL, DEFAULT_MAX_POINT_PX, DEFAULT_MIN_POINT_PX, DimensionStyle,
-    EdlSettings, Image, PointColor, PointRenderer, PointStyle, uses_16_bit_color,
+    EdlSettings, Image, PointColor, PointRenderer, PointStyle, Viewport, uses_16_bit_color,
 };
 use crate::theme::Theme;
 
@@ -33,13 +38,21 @@ use crate::theme::Theme;
 /// with `command_line`.
 #[derive(Args, Debug)]
 pub struct RenderArgs {
-    /// A COPC file path or URL.
-    pub source: String,
+    /// A COPC file path or URL. Optional with --raster: rasters alone are
+    /// drawn from straight above unless the camera options say otherwise.
+    #[arg(required_unless_present = "raster")]
+    pub source: Option<String>,
     /// A second COPC file path or URL to draw with the first, in its
     /// coordinates, as the viewer's comparison does. The camera still frames
     /// the first.
-    #[arg(long, value_name = "SOURCE")]
+    #[arg(long, value_name = "SOURCE", requires = "source")]
     pub compare: Option<String>,
+    /// A GeoTIFF or COG path or URL to draw with the cloud, as the viewer's
+    /// raster layers are: an image (an orthomosaic) flat just below the
+    /// cloud, heights (a DSM) as a surface coloured by height. Repeat it for
+    /// more; later ones are drawn over earlier ones.
+    #[arg(long, value_name = "SOURCE")]
+    pub raster: Vec<String>,
     /// Where to save the PNG.
     #[arg(short, long)]
     pub output: PathBuf,
@@ -417,9 +430,13 @@ impl RenderArgs {
     /// A `copcat render` command that renders the same image.
     pub fn command_line(&self) -> String {
         let quote = |text: &str| format!("\"{text}\"");
-        let mut parts = vec!["copcat render".to_owned(), quote(&self.source)];
+        let mut parts = vec!["copcat render".to_owned()];
+        parts.extend(self.source.as_deref().map(quote));
         if let Some(compare) = &self.compare {
             parts.push(format!("--compare {}", quote(compare)));
+        }
+        for raster in &self.raster {
+            parts.push(format!("--raster {}", quote(raster)));
         }
         parts.extend([
             format!("-o {}", quote(&self.output.to_string_lossy())),
@@ -598,10 +615,14 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
     if size.iter().any(|&side| side == 0 || side > max) {
         return Err(format!("width and height must be 1 to {max} on this GPU"));
     }
+    let mut rasters = open_rasters(&args.raster, &mut renderer)?;
+    let Some(source) = &args.source else {
+        return render_rasters(args, renderer, rasters);
+    };
 
     // The loader wakes egui on news; a context with no window ignores that.
     let loader = Loader::spawn(
-        args.source.clone(),
+        source.clone(),
         args.heights.clone(),
         egui::Context::default(),
     );
@@ -712,9 +733,20 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
             a.info.origin,
         )
     };
+    let origin = a.info.origin;
     // Everything's loaded, so the loader threads can stop.
     drop((a, b));
     let mut viewport = renderer.create_viewport();
+    let flat_z = default_sheet_z(Some(z_min), origin);
+    load_raster_view(
+        &mut renderer,
+        &mut viewport,
+        &mut rasters,
+        origin,
+        flat_z,
+        &camera,
+        size,
+    );
     let image = renderer.capture(&mut viewport, size, &camera, &style, &ids)?;
     write_png(&args.output, &image)?;
     println!(
@@ -723,6 +755,217 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
         image.width,
         image.height,
         format_count(points)
+    );
+    Ok(())
+}
+
+/// The renderer's ids for `render`'s rasters start here, clear of the
+/// clouds'.
+const FIRST_RASTER_ID: u32 = 100;
+
+/// One raster for `render`: open, with workers reading its tiles.
+struct RasterLoad {
+    id: LayerId,
+    source: String,
+    raster: Arc<Raster>,
+    kind: RasterKind,
+    loader: TileLoader,
+    /// Tiles that couldn't be read, not asked for again.
+    failed: HashSet<TileKey>,
+}
+
+/// Opens each of `sources` and loads its coarsest level, which says how
+/// high its heights go and is what's drawn where finer tiles fail.
+fn open_rasters(
+    sources: &[String],
+    renderer: &mut PointRenderer,
+) -> Result<Vec<RasterLoad>, String> {
+    let mut rasters = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let raster = Raster::open(source).map_err(|e| format!("couldn't open {source}: {e}"))?;
+        let raster = Arc::new(raster);
+        let kind = RasterKind::of(raster.info());
+        let mut load = RasterLoad {
+            id: LayerId(FIRST_RASTER_ID + i as u32),
+            source: source.clone(),
+            loader: TileLoader::spawn(raster.clone(), kind, || {}),
+            raster,
+            kind,
+            failed: HashSet::new(),
+        };
+        let levels = &load.raster.info().levels;
+        let coarsest = levels.len().saturating_sub(1);
+        let tiles = levels.get(coarsest).map_or_else(Vec::new, |level| {
+            (0..level.tiles_down())
+                .flat_map(|ty| {
+                    (0..level.tiles_across()).map(move |tx| TileKey::new(coarsest, tx, ty))
+                })
+                .collect()
+        });
+        load.load(tiles, renderer);
+        rasters.push(load);
+    }
+    Ok(rasters)
+}
+
+impl RasterLoad {
+    /// How it's drawn in the frame at `origin`: heights as a surface, an
+    /// image flat at `flat_z`, as the viewer draws a raster by default.
+    fn draw(&self, origin: [f64; 3], flat_z: f32) -> RasterLayerDraw<'_> {
+        RasterLayerDraw {
+            id: self.id,
+            info: self.raster.info(),
+            kind: self.kind,
+            origin,
+            sheet: match self.kind {
+                RasterKind::Heights => Sheet::Surface,
+                RasterKind::Image => Sheet::Flat(flat_z),
+            },
+            opacity: 1.0,
+        }
+    }
+
+    /// Loads `keys` (but those that failed before) and waits for each.
+    fn load(&mut self, keys: Vec<TileKey>, renderer: &mut PointRenderer) {
+        let keys: Vec<TileKey> = keys
+            .into_iter()
+            .filter(|key| !self.failed.contains(key))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        self.loader.want(keys);
+        while let Some(tile) = self.loader.recv() {
+            match tile.result {
+                Ok(data) => renderer.insert_raster_tile(self.id, tile.key, &data),
+                Err(error) => {
+                    eprintln!("copcat: raster tile {:?} failed to load: {error}", tile.key);
+                    self.failed.insert(tile.key);
+                }
+            }
+        }
+    }
+
+    /// The box it's drawn in, relative to `origin`: its ground, and its
+    /// heights' range or `flat_z`.
+    fn local_box(&self, origin: [f64; 3], flat_z: f32, renderer: &PointRenderer) -> (Vec3, Vec3) {
+        let b = self.raster.info().bounds;
+        let local = |[x, y]: [f64; 2]| [(x - origin[0]) as f32, (y - origin[1]) as f32];
+        let ([x0, y0], [x1, y1]) = (local(b.min), local(b.max));
+        let (z0, z1) =
+            renderer
+                .raster_height_range(self.id)
+                .map_or((flat_z, flat_z), |(low, high)| {
+                    let base = origin[2] as f32;
+                    (low - base, high - base)
+                });
+        (Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1))
+    }
+}
+
+/// Loads the tiles `camera`'s view of `rasters` needs, choosing them for
+/// `viewport` again until none is missing (heights that load can move a
+/// surface, and so which tiles it needs).
+fn load_raster_view(
+    renderer: &mut PointRenderer,
+    viewport: &mut Viewport,
+    rasters: &mut [RasterLoad],
+    origin: [f64; 3],
+    flat_z: f32,
+    camera: &OrbitCamera,
+    size: [u32; 2],
+) {
+    loop {
+        let wants = {
+            let draws: Vec<RasterLayerDraw<'_>> = rasters
+                .iter()
+                .map(|raster| raster.draw(origin, flat_z))
+                .collect();
+            renderer.prepare_rasters(viewport, &draws, camera, size, None)
+        };
+        let mut loaded_any = false;
+        for (id, missing) in wants.missing {
+            let Some(raster) = rasters.iter_mut().find(|raster| raster.id == id) else {
+                continue;
+            };
+            let missing: Vec<TileKey> = missing
+                .into_iter()
+                .filter(|key| !raster.failed.contains(key))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            eprintln!(
+                "Loading {} tiles of {}",
+                missing.len(),
+                file_name(&raster.source)
+            );
+            raster.load(missing, renderer);
+            loaded_any = true;
+        }
+        if !loaded_any {
+            return;
+        }
+    }
+}
+
+/// Renders `rasters` with no cloud, in a frame at the first one's centre:
+/// from straight above unless the camera options say otherwise.
+fn render_rasters(
+    args: &RenderArgs,
+    mut renderer: PointRenderer,
+    mut rasters: Vec<RasterLoad>,
+) -> Result<(), String> {
+    let size = [args.width, args.height];
+    let first = rasters
+        .first()
+        .ok_or("nothing to render: give a cloud or --raster")?;
+    let b = first.raster.info().bounds;
+    let origin = [
+        (b.min[0] + b.max[0]) / 2.0,
+        (b.min[1] + b.max[1]) / 2.0,
+        0.0,
+    ];
+    let flat_z = default_sheet_z(None, origin);
+    let bounds = rasters
+        .iter()
+        .map(|raster| raster.local_box(origin, flat_z, &renderer))
+        .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
+        .expect("there's a raster");
+    renderer.set_z_range([bounds.0.z, bounds.1.z]);
+    let mut camera = args.camera.camera(bounds, origin);
+    let cam = &args.camera;
+    if cam.view.is_none() && cam.yaw.is_none() && cam.pitch.is_none() && cam.projection.is_none() {
+        camera.set_view(ViewPreset::Top);
+    }
+    let mut viewport = renderer.create_viewport();
+    load_raster_view(
+        &mut renderer,
+        &mut viewport,
+        &mut rasters,
+        origin,
+        flat_z,
+        &camera,
+        size,
+    );
+    let style = PointStyle {
+        edl: None,
+        ..args.style.point_style(
+            PerCloud::both(PointColor::Height),
+            PerCloud::both(HeightKind::Elevation),
+            false,
+            None,
+            origin,
+        )
+    };
+    drop(rasters);
+    let image = renderer.capture(&mut viewport, size, &camera, &style, &[])?;
+    write_png(&args.output, &image)?;
+    println!(
+        "Saved {} ({} × {}, rasters only)",
+        args.output.display(),
+        image.width,
+        image.height
     );
     Ok(())
 }
@@ -1005,8 +1248,12 @@ mod tests {
     #[test]
     fn command_line_should_parse_back_to_the_same_camera() {
         let args = RenderArgs {
-            source: "C:\\data\\site 1.copc.laz".to_owned(),
+            source: Some("C:\\data\\site 1.copc.laz".to_owned()),
             compare: Some("https://example.com/site 1 (2026).copc.laz".to_owned()),
+            raster: vec![
+                "C:\\data\\ortho 1.tif".to_owned(),
+                "https://example.com/dsm.tif".to_owned(),
+            ],
             output: PathBuf::from("out.png"),
             width: 800,
             height: 600,
@@ -1070,6 +1317,7 @@ mod tests {
 
         assert_eq!(parsed.source, args.source);
         assert_eq!(parsed.compare, args.compare);
+        assert_eq!(parsed.raster, args.raster);
         assert_eq!(parsed.style.difference_tolerance, 3.5);
         assert_eq!(parsed.style.difference_depth, Some(0.25));
         assert_eq!(parsed.camera.target, args.camera.target);
@@ -1355,6 +1603,32 @@ mod tests {
         // Repeated, and with a negative number.
         let style = parse(&["--filter", "intensity >= 100", "--filter", "scan-angle<-5"]);
         assert_eq!(style.filter, ["intensity >= 100", "scan-angle<-5"]);
+    }
+
+    #[test]
+    fn a_raster_alone_should_need_no_cloud() {
+        let argv = ["copcat", "--raster", "ortho.tif", "-o", "out.png"];
+        let args = Cli::try_parse_from(argv).unwrap().render;
+        assert_eq!(args.source, None);
+        assert_eq!(args.raster, ["ortho.tif"]);
+        let line = args.command_line();
+        assert!(
+            line.starts_with("copcat render --raster \"ortho.tif\""),
+            "{line}"
+        );
+        // Neither a cloud nor a raster.
+        assert!(Cli::try_parse_from(["copcat", "-o", "out.png"]).is_err());
+        // Nothing to compare a raster with.
+        let compare = [
+            "copcat",
+            "--raster",
+            "a.tif",
+            "--compare",
+            "b.copc.laz",
+            "-o",
+            "o.png",
+        ];
+        assert!(Cli::try_parse_from(compare).is_err());
     }
 
     #[test]

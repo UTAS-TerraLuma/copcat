@@ -1250,3 +1250,186 @@ fn a_filter_should_not_apply_to_a_cloud_without_its_dimension() {
     let [r, g, _] = site_colour(&image, bbox, 80.0, 15.0);
     assert!(r > 120 && g > 150, "the tree's tip at ({r}, {g}, _)");
 }
+
+/// A raster in `tests/data/raster/`, as `--raster` takes it.
+fn raster(name: &str) -> String {
+    let path = common::data_dir().join("raster").join(name);
+    path.to_str().unwrap().to_owned()
+}
+
+/// Renders rasters alone, with no cloud: `flags` are `copcat render`'s, and
+/// must name them with `--raster`.
+fn render_rasters(name: &str, flags: &[&str]) -> Option<Rgb> {
+    let dir = common::scratch_dir(&format!("golden_render-{name}"));
+    let output = dir.join(format!("{name}.png"));
+    let size = [WIDTH.to_string(), HEIGHT.to_string()];
+    let mut argv = vec![
+        "render",
+        "-o",
+        output.to_str().unwrap(),
+        "--width",
+        &size[0],
+        "--height",
+        &size[1],
+    ];
+    argv.extend_from_slice(flags);
+    let args = Cli::try_parse_from(argv).unwrap().render;
+    if let Err(error) = copcat::render(&args) {
+        common::skip_or_fail_without_gpu(&error);
+        return None;
+    }
+    Some(common::read_png(&output))
+}
+
+/// The colour `rgb-cog.tif` has `east`, `north` metres from the site's
+/// south-west corner: constant over 2 m cells, red 5 a cell east, green 8 a
+/// cell north, blue 128.
+fn rgb_cog_colour(east: f64, north: f64) -> [u32; 3] {
+    let (i, j) = ((east / 2.0).floor() as u32, (north / 2.0).floor() as u32);
+    [5 * i, 8 * j, 128]
+}
+
+fn assert_near(got: [u32; 3], want: [u32; 3], what: &str) {
+    assert!(
+        (0..3).all(|c| got[c].abs_diff(want[c]) <= 12),
+        "{what}: {got:?}, want about {want:?}"
+    );
+}
+
+/// The RGB raster alone, from straight above (as a raster alone is drawn
+/// unless told otherwise): it fills a box the site's 100 x 60 m shape, north
+/// up, in its own colours, with a hole where its mask hides the north-east
+/// corner.
+#[test]
+fn a_raster_alone_should_be_drawn_from_above() {
+    let rgb = raster("rgb-cog.tif");
+    let Some(image) = render_rasters("raster_alone", &["--raster", &rgb]) else {
+        return;
+    };
+    let (count, bbox) = drawn(&image);
+    let [x0, y0, x1, y1] = bbox;
+    let (w, h) = (f64::from(x1 + 1 - x0), f64::from(y1 + 1 - y0));
+    assert!((w / h - 100.0 / 60.0).abs() < 0.05, "drawn box {w} x {h}");
+    // All but the masked tenth of a sixth.
+    let share = count as f64 / (w * h);
+    assert!((0.95..0.99).contains(&share), "{share} of the box drawn");
+    // Away from the 2 m cells' edges.
+    for (east, north) in [(5.0, 5.0), (51.0, 31.0), (95.0, 5.0), (5.0, 55.0)] {
+        assert_near(
+            site_colour(&image, bbox, east, north),
+            rgb_cog_colour(east, north),
+            &format!("at {east}, {north} m"),
+        );
+    }
+    let (x, y) = site_pixel(bbox, 95.0, 55.0);
+    assert_eq!(image.at(x as u32, y as u32), background(&image), "masked");
+    assert_matches_golden("raster_alone", &image);
+}
+
+/// The RGB raster under the fixture from above: the ground's points lie on
+/// it and hide it, while with the ground hidden it shows between the
+/// building and the trees, which are still drawn over it.
+#[test]
+fn a_raster_should_lie_under_the_cloud() {
+    let rgb = raster("rgb-cog.tif");
+    let flags = [
+        "--view",
+        "top",
+        "--color",
+        "classification",
+        "--no-edl",
+        "--point-size",
+        "3",
+        "--raster",
+        &rgb,
+    ];
+    let Some(with_ground) = render("raster_under_ground", &flags) else {
+        return;
+    };
+    let (_, bbox) = drawn(&with_ground);
+    let [r, g, b] = site_colour(&with_ground, bbox, 20.0, 10.0);
+    assert!(r > g && g > b, "ground over the raster at ({r}, {g}, {b})");
+
+    let hidden = [&flags[..], &["--hide-class", "2"]].concat();
+    let Some(image) = render("raster_under_cloud", &hidden) else {
+        return;
+    };
+    // The raster's box is the site's, so it frames the same.
+    let (_, raster_box) = drawn(&image);
+    for c in 0..4 {
+        assert!(
+            raster_box[c].abs_diff(bbox[c]) <= 2,
+            "{raster_box:?}, {bbox:?}"
+        );
+    }
+    for (east, north) in [(20.0, 10.0), (50.0, 30.0), (5.0, 55.0)] {
+        assert_near(
+            site_colour(&image, bbox, east, north),
+            rgb_cog_colour(east, north),
+            &format!("raster at {east}, {north} m"),
+        );
+    }
+    let [r, g, b] = site_colour(&image, bbox, 21.0, 44.0);
+    assert!(r > g + 40 && r > b + 40, "building at ({r}, {g}, {b})");
+    let [r, g, b] = site_colour(&image, bbox, 80.0, 15.0);
+    assert!(g > r + 20 && g > b + 10, "tree at ({r}, {g}, {b})");
+    assert_matches_golden("raster_under_cloud", &image);
+}
+
+/// The DSM drawn as a surface with the fixture from the south, the ground
+/// hidden: the surface, coloured by height like the points, runs under the
+/// trees and the building, which stand up out of it. (The DSM's hole under
+/// the building is behind its walls from here.)
+#[test]
+fn a_dsm_should_be_drawn_as_a_surface_under_the_cloud() {
+    let dsm = raster("dsm-cog.tif");
+    let flags = [
+        "--color",
+        "classification",
+        "--hide-class",
+        "2",
+        "--no-edl",
+        "--point-size",
+        "2",
+        "--raster",
+        &dsm,
+    ];
+    let Some(image) = render("dsm_surface", &flags) else {
+        return;
+    };
+    let Some(plain) = render("dsm_surface_plain", &flags[..flags.len() - 2]) else {
+        return;
+    };
+    let (count, _) = drawn(&image);
+    let (plain_count, _) = drawn(&plain);
+    // The surface covers far more than the trees and the building.
+    assert!(
+        count > 3 * plain_count,
+        "{count} pixels, {plain_count} without"
+    );
+    // Every point drawn without the surface is drawn the same with it: they
+    // all stand on or above it.
+    let clear = background(&plain);
+    let points: Vec<(u32, u32)> = (0..plain.height)
+        .flat_map(|y| (0..plain.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_drawn(plain.at(x, y), clear))
+        .collect();
+    let changed = points
+        .iter()
+        .filter(|&&(x, y)| image.at(x, y) != plain.at(x, y))
+        .count();
+    assert!(
+        changed * 50 < points.len(),
+        "{changed} of {} point pixels changed",
+        points.len()
+    );
+    // The surface itself is viridis, low and blue-purple here.
+    let surface = (0..image.height)
+        .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| !is_drawn(plain.at(x, y), clear) && is_drawn(image.at(x, y), clear))
+        .map(|(x, y)| image.at(x, y))
+        .filter(|[r, g, b]| b > r && b > g)
+        .count();
+    assert!(surface * 2 > count - points.len(), "{surface} blue pixels");
+    assert_matches_golden("dsm_surface", &image);
+}

@@ -36,8 +36,8 @@ Most of this list depends on your setup.
 | Your data sources | Each STAC source you've added; choosing one browses into it |
 | Load more… | Inside a data source, fetches the next page when there is one |
 | Refresh | Inside a data source, fetches its list again |
-| From file… | Choose a COPC file on disk (`file.open`) |
-| From URL… | Type or paste a COPC URL or path, in the palette (`file.open_url`) |
+| From file… | Choose a COPC file, or a GeoTIFF or COG to open as a raster, on disk (`file.open`) |
+| From URL… | Type or paste a COPC (or `.tif`) URL or path, in the palette (`file.open_url`) |
 | From STAC… | List the data sources to browse, or add one (`sources.list`) |
 
 ## The command palette (Ctrl+P)
@@ -84,6 +84,15 @@ bound in `keybindings`.
 | Close comparison (show A alone; B stays open) | | `compare.close` | yes |
 | Show or hide cloud A | | `layers.toggle_a` | yes |
 | Show or hide cloud B | | `layers.toggle_b` | yes |
+
+### Rasters
+
+GeoTIFFs and COGs open with the opening commands above, by their `.tif` or
+`.tiff` extension; see [Rasters](../README.md#rasters).
+
+| Command | Shortcut | Id | In the palette |
+|---|---|---|---|
+| Show or hide rasters (hides them all if any is shown, else shows them all) | | `layers.toggle_rasters` | yes |
 
 ### View
 

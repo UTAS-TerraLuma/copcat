@@ -58,6 +58,8 @@ pub(crate) enum Command {
     CloseLayer(LayerId),
     /// Close the cloud shown (A, while comparing).
     CloseCurrentLayer,
+    /// Hide every raster layer if any is shown, else show them all.
+    ToggleRasters,
     /// Compare two open clouds: draw `a` and `b` together.
     ComparePair(PerCloud<LayerId>),
     /// List the other open clouds in the command palette, to compare the
@@ -224,6 +226,7 @@ impl Command {
             Self::PickLayer,
             Self::PickComparison,
             Self::CloseCurrentLayer,
+            Self::ToggleRasters,
         ]);
         commands.extend([Self::SetMode(Mode::Explore), Self::SetMode(Mode::Subcloud)]);
         commands.extend(ShapeKind::ALL.map(Self::SubcloudTool));
@@ -288,6 +291,7 @@ impl Command {
             Self::CloseComparison,
             Self::ToggleLayer(CloudSlot::A),
             Self::ToggleLayer(CloudSlot::B),
+            Self::ToggleRasters,
             Self::SetProjection(Projection::Perspective),
             Self::SetProjection(Projection::Orthographic),
             Self::ToggleProjection,
@@ -373,6 +377,7 @@ impl Command {
             Self::PickLayer => info("layers.pick", "Switch to cloud…", None),
             Self::CloseLayer(_) => info("layers.close", "Close cloud", None),
             Self::CloseCurrentLayer => info("layers.close_current", "Close the cloud shown", None),
+            Self::ToggleRasters => info("layers.toggle_rasters", "Show or hide rasters", None),
             Self::ComparePair(_) => info("compare.pair", "Compare two clouds", None),
             Self::PickComparison => info("compare.with_open", "Compare with an open cloud…", None),
             Self::SetMode(Mode::Explore) => info("mode.explore", "Explore mode", None),

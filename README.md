@@ -223,6 +223,63 @@ for the shown cloud's. Rendering settings, hidden classes and filters apply to e
 cloud; each cloud keeps the heights it was opened with (see
 [Elevation and height above ground](#elevation-and-height-above-ground)).
 
+The Layers section also lists the rasters open (see [Rasters](#rasters)), after the
+clouds.
+
+## Rasters
+
+Open a GeoTIFF or Cloud Optimized GeoTIFF (a `.tif` or `.tiff` file or URL) as you
+would a cloud, from the **Open** menu, quick open or the command line, and it's drawn
+in the 3D view with the clouds, in their coordinates: an orthomosaic under the
+points, say, or a DSM. Several can be open at once. The **Layers** section lists them
+after the clouds, each with a checkbox that shows or hides it and an X that closes
+it; **Show or hide rasters** in the command palette hides them all, or shows them all
+again if none is shown.
+
+```sh
+copcat open site.copc.laz ortho.tif dsm.tif
+```
+
+- An image (8-bit grey, RGB or RGBA) is drawn flat, by default just below the lowest
+  point of the cloud shown, so the ground's points sit on it; with no cloud, at
+  height 0. Tick **Set height** to choose the height (in metres, in the file's
+  coordinates). Transparent pixels, the file's mask and its nodata value leave holes.
+- Heights (one band of anything but bytes, such as a DSM or DTM) are drawn as a
+  surface at those heights, coloured on the same ramp and over the same range as
+  points coloured by height, with holes where there's no data. **Draw flat** draws
+  them flat instead, at the height above.
+- **Opacity** fades a raster over what's behind it.
+
+Rasters are drawn in the order listed, so a later one is on top of an earlier one at
+the same height. Points in front of a raster hide it, and a surface hides the points
+under it. Rasters aren't outlined or darkened by eye-dome lighting, don't count as
+points for Difference colouring, and never hide survey points. In an orthographic view
+the grid's lines are drawn over rasters (but still behind points), as a scale on an
+orthomosaic. In Subcloud mode a raster is cut to the subcloud's outline like the
+points; the subcloud map doesn't draw rasters.
+
+Only the part of a raster in view is read, at the overview level that suits how big
+its pixels are on screen: the coarsest level first, then finer tiles as they arrive,
+in the background. Tiles read are kept on the GPU, up to 256 MB in all, the least
+recently drawn making way. Images are smoothed when zoomed out and drawn with crisp
+pixels when zoomed in past one pixel per screen pixel.
+
+Rasters aren't reprojected: a raster whose EPSG code differs from a cloud's is drawn
+anyway, with a warning that they may not line up. With no cloud open, the view looks
+straight down at the first raster opened, and every control works as it does with a
+cloud.
+
+`copcat render` draws rasters with `--raster`, repeated for more, each the way the
+viewer draws it by default (images flat just below the cloud, heights as a surface,
+opaque). It needs no cloud: rasters alone are drawn from straight above unless the
+camera options say otherwise. **Copy as command** writes the rasters shown, though
+not their opacity, height or **Draw flat**.
+
+```sh
+copcat render site.copc.laz --raster ortho.tif -o site.png
+copcat render --raster dsm.tif -o dsm.png --pitch 35
+```
+
 ## Comparing two clouds
 
 Any two open clouds can be drawn together, as A and B. The **Compare** button on a
@@ -489,6 +546,7 @@ the subcloud tools and the views from each side). The commands are:
 | `compare.with_open` | Compare with an open cloud… | |
 | `compare.close` | Close comparison (show A alone) | |
 | `layers.toggle_a`, `layers.toggle_b` | Show or hide cloud A or B | |
+| `layers.toggle_rasters` | Show or hide rasters (hides them all if any is shown) | |
 | `mode.explore`, `mode.subcloud` | Explore or Subcloud mode | |
 | `subcloud.tool_line`, `subcloud.tool_circle`, `subcloud.tool_square` | Draw a line, circle or square subcloud | |
 | `subcloud.cancel_tool` | Cancel the subcloud tool | Esc while a tool is picked |

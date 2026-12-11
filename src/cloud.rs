@@ -72,6 +72,8 @@ pub struct CloudInfo {
     pub dimensions: Vec<ScalarDimension>,
     /// The kind of coordinate system, if the file says.
     pub crs: Option<CrsKind>,
+    /// Its horizontal coordinate system's EPSG code, if the file gives one.
+    pub epsg: Option<u32>,
 }
 
 impl CloudInfo {
@@ -103,6 +105,7 @@ impl CloudInfo {
             heights,
             dimensions,
             crs: crs_kind(header),
+            epsg: crs_epsg(header),
         }
     }
 
@@ -239,16 +242,29 @@ pub fn extra_dimensions(header: &CopcHeader) -> Vec<ExtraDimension> {
 
 /// The kind of CRS in the file's projection VLRs (or EVLRs), if any.
 fn crs_kind(header: &CopcHeader) -> Option<CrsKind> {
+    crs::crs_kind(
+        projection_record(header, crs::WKT_RECORD_ID),
+        projection_record(header, crs::GEOKEYS_RECORD_ID),
+    )
+}
+
+/// The EPSG code of the CRS in the file's projection VLRs, if they give one.
+fn crs_epsg(header: &CopcHeader) -> Option<u32> {
+    crs::crs_epsg(
+        projection_record(header, crs::WKT_RECORD_ID),
+        projection_record(header, crs::GEOKEYS_RECORD_ID),
+    )
+}
+
+/// The data of the projection VLR (or EVLR) `record_id`, if the file has it.
+fn projection_record(header: &CopcHeader, record_id: u16) -> Option<&[u8]> {
     let las_header = header.las_header();
-    let record = |record_id: u16| {
-        las_header
-            .vlrs()
-            .iter()
-            .chain(las_header.evlrs())
-            .find(|vlr| vlr.user_id == crs::PROJECTION_USER_ID && vlr.record_id == record_id)
-            .map(|vlr| vlr.data.as_slice())
-    };
-    crs::crs_kind(record(crs::WKT_RECORD_ID), record(crs::GEOKEYS_RECORD_ID))
+    las_header
+        .vlrs()
+        .iter()
+        .chain(las_header.evlrs())
+        .find(|vlr| vlr.user_id == crs::PROJECTION_USER_ID && vlr.record_id == record_id)
+        .map(|vlr| vlr.data.as_slice())
 }
 
 /// Converts a world position to `f32` metres relative to `origin`.
@@ -325,6 +341,7 @@ mod tests {
             heights: HeightSources::default(),
             dimensions: Vec::new(),
             crs: None,
+            epsg: None,
         }
     }
 

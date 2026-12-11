@@ -13,10 +13,12 @@ use crate::export::{self, CameraArgs, ColorArg, PointSizeArg, RenderArgs, StyleA
 use crate::filter::{MAX_FILTERS, PointFilter};
 use crate::heights::HeightSettings;
 use crate::lod;
+use crate::renderer::Viewport;
 use crate::subcloud::Footprint;
 
 use super::commands::{Command, Keymap};
 use super::panels::{NumberField, prop_control, prop_row};
+use super::rasters;
 use super::scene::point_style;
 use super::session::Session;
 use super::settings::{ColorMode, ExportSettings, PointSizeMode, ViewSettings};
@@ -32,6 +34,10 @@ pub(crate) struct ImageExport {
     pub(crate) writing: Option<JoinHandle<Result<PathBuf, String>>>,
     /// What the last click did, to show under the buttons.
     pub(crate) status: Option<Result<String, String>>,
+    /// The job's own viewport, which chooses the raster tiles it needs
+    /// while it waits, and draws it. Dropped afterwards, so the big target
+    /// doesn't stay in GPU memory.
+    pub(crate) viewport: Option<Viewport>,
 }
 
 impl ImageExport {
@@ -104,7 +110,16 @@ impl ViewerApp {
         // Only what's on screen: B if it's shown with A.
         let compare = clouds.b.filter(|_| clouds.visible.b);
         let dimension = self.dimension.style.as_ref().map(|style| &style.dimension);
-        let args = render_args(
+        // As the command draws them: its own way, whatever each one's
+        // opacity, height or Draw flat.
+        let rasters = self
+            .layers
+            .iter()
+            .filter_map(|layer| layer.raster())
+            .filter(|raster| raster.options.shown && raster.open().is_some())
+            .map(|raster| raster.source.clone())
+            .collect();
+        let mut args = render_args(
             ShownClouds {
                 session: clouds.a,
                 compare,
@@ -116,8 +131,39 @@ impl ViewerApp {
             size,
             ctx.pixels_per_point(),
         );
+        args.raster = rasters;
         ctx.copy_text(args.command_line());
         self.export.status = Some(Ok("Copied a copcat render command".to_owned()));
+    }
+
+    /// Chooses the raster tiles the image being saved needs, in its own
+    /// viewport, asking for those missing. Returns whether they've all
+    /// loaded (or failed), or there's no image waiting.
+    fn prepare_export_rasters(&mut self) -> bool {
+        let Some(job) = &self.export.job else {
+            self.export.viewport = None;
+            return true;
+        };
+        let (Some(origin), Some(low)) = (
+            self.layers.frame(),
+            self.clouds().map(|clouds| clouds.bounds().0.z),
+        ) else {
+            return true;
+        };
+        let viewport = self
+            .export
+            .viewport
+            .get_or_insert_with(|| self.renderer.create_viewport());
+        rasters::prepare_view(
+            &mut self.renderer,
+            viewport,
+            self.layers.list_mut(),
+            origin,
+            rasters::default_sheet_z(Some(low), origin),
+            &job.camera,
+            job.size,
+            job.clip,
+        )
     }
 
     /// The subcloud's outline, in Subcloud mode.
@@ -131,10 +177,12 @@ impl ViewerApp {
     /// Renders the image being saved once its nodes have loaded, and
     /// reports when the PNG has been written. It shows the clouds shown.
     pub(crate) fn finish_export(&mut self, ctx: &egui::Context) {
+        let rasters_loaded = self.prepare_export_rasters();
         let export = &mut self.export;
         if let Some(mut clouds) = self.layers.clouds_mut()
             && let Some((done, total)) = clouds.as_ref().export_progress(&self.renderer)
             && done == total
+            && rasters_loaded
             && let Some(job) = export.job.take()
         {
             let style = point_style(
@@ -146,9 +194,10 @@ impl ViewerApp {
                 &self.theme,
             );
             let ids = clouds.take_export_ids();
-            // Its own viewport, dropped afterwards, so the big target doesn't
-            // stay in GPU memory.
-            let mut viewport = self.renderer.create_viewport();
+            let mut viewport = export
+                .viewport
+                .take()
+                .unwrap_or_else(|| self.renderer.create_viewport());
             match self
                 .renderer
                 .capture(&mut viewport, job.size, &job.camera, &style, &ids)
@@ -336,8 +385,9 @@ pub(crate) fn render_args(
     let [width, height] = size;
     let colouring_by_dimension = settings.color_mode == ColorMode::Dimension;
     RenderArgs {
-        source: session.info.source.clone(),
+        source: Some(session.info.source.clone()),
         compare: compare.map(|compare| compare.info.source.clone()),
+        raster: Vec::new(),
         output: PathBuf::from("copcat.png"),
         width,
         height,

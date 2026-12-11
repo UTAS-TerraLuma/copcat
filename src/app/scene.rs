@@ -22,6 +22,7 @@ use super::camera_input::camera_controls;
 use super::clouds::{Clouds, CloudsMut};
 use super::commands::Command;
 use super::hover;
+use super::rasters;
 use super::session::Views;
 use super::settings::{
     DiagnosticsSettings, GridSettings, MapStyleSettings, PointSizeMode, ViewSettings,
@@ -32,7 +33,7 @@ use super::survey_overlay;
 use super::tool_strip::tool_strip;
 
 /// Gap between the 3D view's edges and the gizmo, in logical pixels.
-const OVERLAY_MARGIN: f32 = 10.0;
+pub(crate) const OVERLAY_MARGIN: f32 = 10.0;
 
 /// Where each image is rendered.
 pub(crate) struct Viewports {
@@ -218,6 +219,17 @@ impl Scene<'_> {
         };
         let visible = clouds.ids(|session| &session.selection.keys);
         let style = self.style(area.pixels_per_point, clip);
+        let (origin, low) = (clouds.a.info.origin, clouds.bounds().0.z);
+        rasters::prepare_view(
+            self.renderer,
+            &mut self.viewports.main,
+            self.clouds.layers,
+            origin,
+            rasters::default_sheet_z(Some(low), origin),
+            camera,
+            area.size_px,
+            clip,
+        );
         self.renderer.render(
             &mut self.viewports.main,
             area.size_px,

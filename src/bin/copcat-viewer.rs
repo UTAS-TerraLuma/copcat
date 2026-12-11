@@ -9,7 +9,8 @@ use clap::Parser;
 #[command(version)]
 struct Args {
     /// COPC file paths or URLs to open on startup. The first is shown; the
-    /// others are opened beside it, to switch to.
+    /// others are opened beside it, to switch to. GeoTIFFs and COGs (.tif or
+    /// .tiff) open as rasters, drawn with the clouds.
     sources: Vec<String>,
     /// Another COPC file path or URL to compare with the first, in the same
     /// coordinates.
