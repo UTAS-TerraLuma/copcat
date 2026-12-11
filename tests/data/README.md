@@ -75,3 +75,29 @@ PDAL's COPC writer doesn't lay out the octree identically on every run, so
 regenerating gives a file with the same points but different bytes and node
 contents. That changes renders slightly: after regenerating, update the
 goldens (see `tests/golden_render.rs`) and say why in the commit.
+
+`raster/` holds synthetic GeoTIFFs over the fixture for the raster reader
+(`src/raster/`, `tests/raster.rs`), made by `generate_rasters.py` with GDAL
+3.13.3 from conda-forge (its Python bindings and numpy). All cover X
+500000–500100, Y 5400000–5400060 in EPSG:32755 (WGS 84 / UTM 55S), the
+fixture's extent, and their values are analytic:
+
+- `dsm-cog.tif`: Float32 heights at 1 m (100 × 60), a COG with 32 × 32 tiles,
+  Deflate with the floating-point predictor, and average overviews 50 × 30 and
+  25 × 15. Heights are `ground_z` from `generate_fixture.py` at pixel centres
+  (a plane, so bilinear sampling is exact), with nodata -9999 over the
+  building's footprint, 12–30, 38–50 m from the south-west corner.
+- `dsm-strips.tif`: the same as a plain striped GeoTIFF (LZW, 8 rows a strip,
+  no overviews) tagged PixelIsPoint; it must georeference the same as the COG.
+- `rgb-cog.tif`: RGB u8 at 0.5 m (200 × 120), a COG with 64 × 64 Deflate
+  tiles, average overviews 100 × 60 and 50 × 30, and a GDAL internal mask.
+  Colours are constant over 2 m cells: for the cell `(i, j) = (floor(x / 2),
+  floor(y / 2))` (metres from the south-west corner) red is `5 i`, green `8 j`
+  and blue 128. The mask hides the north-east corner, 90–100, 50–60 m.
+- `rgb-jpeg-cog.tif`: the same pixels and mask, JPEG in YCbCr (quality 95,
+  4:2:0), as GDAL writes orthomosaics.
+- `rgba-strips.tif`: the same colours at 2 m (50 × 30) with an alpha band, 0
+  over the same corner; striped, Deflate.
+
+Each is under 17 KB. GDAL warns that COG block sizes under 128 are unusual;
+they're small here to give several tiles and overviews in a few KB.
