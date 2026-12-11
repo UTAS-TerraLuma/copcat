@@ -539,7 +539,7 @@ impl Raster {
     /// bilinearly between pixel centres and skipping nodata pixels. `None`
     /// off the raster or where none of the nearest pixels has data.
     pub fn sample_height(&self, x: f64, y: f64) -> Result<Option<f32>, RasterError> {
-        Ok(self.sample_heights(&[[x, y]])?[0])
+        Ok(self.sample_heights(0, &[[x, y]])?[0])
     }
 
     /// Heights along a polyline in world coordinates: every `step` (CRS
@@ -551,6 +551,21 @@ impl Raster {
         line: &[[f64; 2]],
         step: f64,
     ) -> Result<Vec<ProfileSample>, RasterError> {
+        self.sample_profile_at(0, line, step)
+    }
+
+    /// [`Self::sample_profile`] from `level` (0 is full resolution, then
+    /// each overview, finest first), reading only that level's tiles.
+    pub fn sample_profile_at(
+        &self,
+        level: usize,
+        line: &[[f64; 2]],
+        step: f64,
+    ) -> Result<Vec<ProfileSample>, RasterError> {
+        let levels = self.info.levels.len();
+        if level >= levels {
+            return Err(RasterError::NoLevel { level, levels });
+        }
         let total: f64 = line
             .windows(2)
             .map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]))
@@ -561,7 +576,7 @@ impl Raster {
         }
         let positions = profile_positions(line, step);
         let points: Vec<[f64; 2]> = positions.iter().map(|&(_, p)| p).collect();
-        let heights = self.sample_heights(&points)?;
+        let heights = self.sample_heights(level, &points)?;
         Ok(positions
             .into_iter()
             .zip(heights)
@@ -573,10 +588,14 @@ impl Raster {
             .collect())
     }
 
-    /// Bilinear heights at `points`, reading each needed full-resolution
+    /// Bilinear heights at `points` from `level_index`, reading each needed
     /// tile once.
-    fn sample_heights(&self, points: &[[f64; 2]]) -> Result<Vec<Option<f32>>, RasterError> {
-        let level = &self.info.levels[0];
+    fn sample_heights(
+        &self,
+        level_index: usize,
+        points: &[[f64; 2]],
+    ) -> Result<Vec<Option<f32>>, RasterError> {
+        let level = &self.info.levels[level_index];
         let (width, height) = (i64::from(level.width), i64::from(level.height));
         let pixels: Vec<Option<[f64; 2]>> = points
             .iter()
@@ -597,7 +616,7 @@ impl Raster {
             }
         }
         for (&(tx, ty), tile) in tiles.iter_mut() {
-            *tile = Some(self.read_tile_f32(0, tx, ty, 0)?);
+            *tile = Some(self.read_tile_f32(level_index, tx, ty, 0)?);
         }
         let value = |i: i64, j: i64| {
             if !on_raster(i, j) {

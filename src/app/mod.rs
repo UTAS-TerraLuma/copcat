@@ -19,6 +19,7 @@
 //! - [`subcloud_tool`]: drawing a subcloud on the explore view.
 //! - [`measure_tool`]: measuring distances and heights over either mode's
 //!   3D view, and the Measurements section.
+//! - [`transect`]: height rasters' profile lines along a line subcloud.
 //! - [`export_ui`]: the Save image section and its job.
 //! - [`open_ui`]: the menu bar (File, Open and View), and opening a file.
 //! - [`settings_window`]: the Settings window: the theme, the default
@@ -61,6 +62,7 @@ mod survey_panel;
 mod thumbnails;
 mod toasts;
 mod tool_strip;
+pub(crate) mod transect;
 mod user_config;
 
 use std::mem;
@@ -253,6 +255,14 @@ impl ViewerApp {
         Ok(app)
     }
 
+    /// The profile lines drawn in the subcloud view, for tests.
+    pub(crate) fn transect_profiles(&self) -> Vec<transect::ProfileReport> {
+        self.subcloud
+            .as_ref()
+            .map(|mode| mode.profiles.report())
+            .unwrap_or_default()
+    }
+
     /// The clouds drawn, once the current one is open.
     pub(crate) fn clouds(&self) -> Option<Clouds<'_>> {
         self.layers.clouds()
@@ -377,6 +387,7 @@ impl ViewerApp {
             }
             Command::CloseLayer(id) => self.layers.get(*id).is_some(),
             Command::ToggleRasters => self.layers.has_rasters(),
+            Command::ToggleProfileLines => self.has_height_rasters(),
             Command::CloseCurrentLayer => self.layers.current().is_some(),
             Command::ComparePair(pair) => {
                 pair.a != pair.b
@@ -448,6 +459,7 @@ impl ViewerApp {
             Command::PickLayer => self.pick_layer(),
             Command::CloseLayer(id) => self.close_layer(id),
             Command::ToggleRasters => self.toggle_rasters(),
+            Command::ToggleProfileLines => self.toggle_profile_lines(),
             Command::CloseCurrentLayer => {
                 if let Some(id) = self.layers.current() {
                     self.close_layer(id);

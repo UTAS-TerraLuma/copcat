@@ -45,6 +45,24 @@ pub use export::{RenderArgs, render};
 pub use heights::HeightSettings;
 pub use summary::{CloudSummary, SummaryPoint, read_cloud, read_cloud_in_frame};
 
+#[doc(hidden)]
+pub use app::transect::ProfileReport;
+
+/// What UI tests can read of the viewer's state besides what it shows.
+/// Not a stable API.
+#[doc(hidden)]
+pub trait ViewerProbe {
+    /// The profile lines drawn in the subcloud view: see
+    /// [`ProfileReport`].
+    fn transect_profiles(&self) -> Vec<ProfileReport>;
+}
+
+impl ViewerProbe for app::ViewerApp {
+    fn transect_profiles(&self) -> Vec<ProfileReport> {
+        app::ViewerApp::transect_profiles(self)
+    }
+}
+
 /// Opens the viewer window and blocks until it's closed. `sources` are COPC
 /// URLs or file paths to open on startup, reading their heights from where
 /// `heights` says: the first is shown, and the others opened beside it to
@@ -139,7 +157,7 @@ pub fn viewer_app_opening(
     cc: &eframe::CreationContext<'_>,
     sources: Vec<String>,
     heights: HeightSettings,
-) -> Result<impl eframe::App + use<>, &'static str> {
+) -> Result<impl eframe::App + ViewerProbe + use<>, &'static str> {
     app::ViewerApp::new(cc, sources, None, heights, None)
 }
 

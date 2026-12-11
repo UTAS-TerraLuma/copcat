@@ -282,6 +282,30 @@ fn sample_profile_should_follow_the_line_and_leave_gaps_over_nodata() {
     ));
 }
 
+#[test]
+fn sample_profile_at_an_overview_should_read_the_same_plane() {
+    let raster = open("dsm-cog.tif");
+    // South of the hole, away from the edges by more than half of the
+    // coarsest level's 4 m pixel.
+    let line = [[X0 + 2.0, Y0 + 20.0], [X0 + 98.0, Y0 + 20.0]];
+    for level in 1..raster.info().levels.len() {
+        let samples = raster.sample_profile_at(level, &line, 4.0).unwrap();
+        assert_eq!(samples.len(), 25, "level {level}");
+        for sample in &samples {
+            let (x, y) = (sample.position[0] - X0, sample.position[1] - Y0);
+            let height = sample.height.unwrap_or_else(|| panic!("{sample:?}"));
+            assert!(
+                (f64::from(height) - ground_z(x, y)).abs() < 1e-3,
+                "level {level}: {sample:?}"
+            );
+        }
+    }
+    assert!(matches!(
+        raster.sample_profile_at(9, &line, 4.0),
+        Err(RasterError::NoLevel { level: 9, .. })
+    ));
+}
+
 /// Checks a tile of an RGB fixture against the colours, allowing `tolerance`
 /// in each channel, except within `margin` level pixels of the hidden
 /// corner, where only the alpha is checked. Returns the largest error seen.

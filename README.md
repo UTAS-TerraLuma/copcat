@@ -248,7 +248,8 @@ copcat open site.copc.laz ortho.tif dsm.tif
   surface at those heights, coloured on the same ramp and over the same range as
   points coloured by height, with holes where there's no data. **Draw flat** draws
   them flat instead, at the height above.
-- **Opacity** fades a raster over what's behind it.
+- **Opacity** fades a raster over what's behind it. At 0 it isn't drawn at all, so
+  it doesn't hide the points behind it either.
 
 Rasters are drawn in the order listed, so a later one is on top of an earlier one at
 the same height. Points in front of a raster hide it, and a surface hides the points
@@ -257,6 +258,33 @@ points for Difference colouring, and never hide survey points. In an orthographi
 the grid's lines are drawn over rasters (but still behind points), as a scale on an
 orthomosaic. In Subcloud mode a raster is cut to the subcloud's outline like the
 points; the subcloud map doesn't draw rasters.
+
+### Profile lines
+
+In a line subcloud (a transect), each heights raster shown is also drawn as a line
+along the subcloud's centre, from A to B, at the raster's heights: its profile, so
+you can see where a DSM or DTM lies against the points. Side-on it reads as the
+profile; it stays on the same heights from any angle. It's drawn over the points,
+never hidden by them, a couple of pixels wide, with a gap wherever the raster has no
+data. Each raster's line has its own colour, shown beside its **Profile line**
+checkbox in the **Layers** section, and a legend at the bottom left of the view names
+each raster's file. Hovering a line shows how far along the transect the pointer is
+and the raster's height there (unless point info on hover is off). Untick **Profile
+line** to leave a raster's line out, or use **Show or hide profile lines** in the
+command palette for all of them. To see the line without the raster's surface, set
+the raster's **Opacity** to 0.
+
+The line is sampled in the background every pixel of the raster, from its coarsest
+overview first and then at full resolution, so a long line on a remote COG shows
+roughly at once and sharpens when its tiles arrive. A line so long it would take more
+than 4096 samples is sampled further apart, from the overview that suits. It's
+sampled again when the line moves or another raster's line is turned on.
+
+Profile lines are at the raster's own heights, as survey points are at their file's,
+even when the cloud is drawn at height above ground (see
+[Elevation and height above ground](#elevation-and-height-above-ground)). Circle and
+square subclouds have no profile lines, the subcloud map doesn't draw them, and
+neither do saved images or `copcat render`.
 
 Only the part of a raster in view is read, at the overview level that suits how big
 its pixels are on screen: the coarsest level first, then finer tiles as they arrive,
@@ -592,6 +620,7 @@ the subcloud tools and the views from each side). The commands are:
 | `compare.close` | Close comparison (show A alone) | |
 | `layers.toggle_a`, `layers.toggle_b` | Show or hide cloud A or B | |
 | `layers.toggle_rasters` | Show or hide rasters (hides them all if any is shown) | |
+| `layers.toggle_profile_lines` | Show or hide profile lines (hides them all if any is on) | |
 | `mode.explore`, `mode.subcloud` | Explore or Subcloud mode | |
 | `subcloud.tool_line`, `subcloud.tool_circle`, `subcloud.tool_square` | Draw a line, circle or square subcloud | |
 | `subcloud.cancel_tool` | Cancel the subcloud tool | Esc while a tool is picked |
