@@ -1,6 +1,7 @@
 //! What kind of coordinate reference system a cloud is in, read from its
-//! WKT or GeoTIFF keys. Only enough to name the axes: a projected CRS has
-//! eastings and northings, so the gizmo can say E, N and U.
+//! WKT or GeoTIFF keys. Only enough to name the axes (a projected CRS has
+//! eastings and northings, so the gizmo can say E, N and U) and to tell
+//! whether two layers say they're in different systems (their EPSG codes).
 
 /// The LAS user id of the CRS records.
 pub const PROJECTION_USER_ID: &str = "LASF_Projection";
@@ -107,6 +108,132 @@ pub fn crs_kind(wkt: Option<&[u8]>, geokeys: Option<&[u8]>) -> Option<CrsKind> {
     from_wkt.or_else(|| geokeys.and_then(kind_from_geokeys))
 }
 
+/// The EPSG code of the horizontal CRS a WKT (version 1 or 2) describes:
+/// the `AUTHORITY["EPSG", …]` or `ID["EPSG", …]` of the CRS itself, not of
+/// its datum or units, and for a compound or bound CRS that of its first
+/// CRS. `None` if it doesn't give one.
+pub fn epsg_from_wkt(wkt: &str) -> Option<u32> {
+    const WRAPPERS: [&str; 4] = ["COMPD_CS", "COMPOUNDCRS", "BOUNDCRS", "SOURCECRS"];
+    let elements = elements(wkt);
+    // The first element that isn't a wrapper is the horizontal CRS.
+    let (crs, crs_depth) = elements
+        .iter()
+        .enumerate()
+        .find(|(_, (keyword, _, _))| !WRAPPERS.contains(&keyword.as_str()))
+        .map(|(index, (_, depth, _))| (index, *depth))?;
+    elements[crs + 1..]
+        .iter()
+        .take_while(|(_, depth, _)| *depth > crs_depth)
+        .filter(|(keyword, depth, _)| {
+            *depth == crs_depth + 1 && (keyword == "AUTHORITY" || keyword == "ID")
+        })
+        .find_map(|(_, _, arguments)| {
+            let mut parts = arguments
+                .split(',')
+                .map(|part| part.trim().trim_matches('"'));
+            let authority = parts.next()?;
+            let code = parts.next()?;
+            authority
+                .eq_ignore_ascii_case("EPSG")
+                .then(|| code.parse().ok())
+                .flatten()
+        })
+}
+
+/// Each WKT element: its keyword, how deep it's nested (0 for the
+/// outermost) and the text of its arguments up to its first nested element
+/// or its end. Quoted text is kept as it is.
+fn elements(wkt: &str) -> Vec<(String, usize, String)> {
+    let mut elements: Vec<(String, usize, String)> = Vec::new();
+    // The elements open around the current character, innermost last, as
+    // indices into `elements`; `collecting` while their own arguments go on.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut word = String::new();
+    let mut in_quotes = false;
+    for c in wkt.chars() {
+        if in_quotes || c == '"' {
+            if c == '"' {
+                in_quotes = !in_quotes;
+            }
+            if let Some(&(index, true)) = open.last() {
+                elements[index].2.push(c);
+            }
+            word.clear();
+            continue;
+        }
+        match c {
+            '[' | '(' => {
+                let keyword = std::mem::take(&mut word).to_ascii_uppercase();
+                if let Some(last) = open.last_mut() {
+                    // Its own arguments end where a nested element starts;
+                    // the keyword went in with them, so take it out.
+                    if last.1 {
+                        let arguments = &mut elements[last.0].2;
+                        let kept = arguments.trim_end().len() - keyword.len();
+                        arguments.truncate(kept);
+                    }
+                    last.1 = false;
+                }
+                elements.push((keyword, open.len(), String::new()));
+                open.push((elements.len() - 1, true));
+            }
+            ']' | ')' => {
+                open.pop();
+                word.clear();
+            }
+            _ => {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    word.push(c);
+                } else {
+                    word.clear();
+                }
+                if let Some(&(index, true)) = open.last() {
+                    elements[index].2.push(c);
+                }
+            }
+        }
+    }
+    elements
+}
+
+/// The EPSG code of the CRS a GeoTIFF GeoKeyDirectoryTag (as stored in LAS)
+/// names: its projected CRS, else its geographic one. `None` if it names
+/// neither, or only a user-defined one.
+pub fn epsg_from_geokeys(data: &[u8]) -> Option<u32> {
+    const GEOGRAPHIC_TYPE: u16 = 2048;
+    const PROJECTED_TYPE: u16 = 3072;
+    /// GeoTIFF's "user-defined" value: no EPSG code.
+    const USER_DEFINED: u16 = 32767;
+    let shorts: Vec<u16> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let count = usize::from(*shorts.get(3)?);
+    let keys = shorts.get(4..)?.as_chunks::<4>().0;
+    let value = |id: u16| {
+        keys.iter()
+            .take(count)
+            .find(|[key, location, ..]| *key == id && *location == 0)
+            .map(|&[.., value]| value)
+            .filter(|&value| value != 0 && value != USER_DEFINED)
+    };
+    value(PROJECTED_TYPE)
+        .or_else(|| value(GEOGRAPHIC_TYPE))
+        .map(u32::from)
+}
+
+/// The EPSG code of a file's horizontal CRS, from its WKT or else its
+/// GeoTIFF keys, either of which may be missing.
+pub fn crs_epsg(wkt: Option<&[u8]>, geokeys: Option<&[u8]>) -> Option<u32> {
+    let from_wkt = wkt.and_then(|bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        epsg_from_wkt(text.trim_end_matches('\0'))
+    });
+    from_wkt.or_else(|| geokeys.and_then(epsg_from_geokeys))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +322,47 @@ mod tests {
         );
         assert_eq!(kind_from_geokeys(&geokeys(&[])), None);
         assert_eq!(kind_from_geokeys(&[]), None);
+    }
+
+    #[test]
+    fn epsg_from_wkt_should_read_the_crs_own_code_not_its_datums() {
+        assert_eq!(epsg_from_wkt(UTM_WKT1), Some(32755));
+        assert_eq!(epsg_from_wkt(UTM_WKT2), Some(32755));
+        let geographic = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#;
+        assert_eq!(epsg_from_wkt(geographic), Some(4326));
+        // Only the datum has one.
+        let no_code =
+            r#"GEOGCS["Local",DATUM["WGS_1984",AUTHORITY["EPSG","6326"]],UNIT["degree",0.01]]"#;
+        assert_eq!(epsg_from_wkt(no_code), None);
+        assert_eq!(epsg_from_wkt(GEOGRAPHIC_WKT2), None);
+        assert_eq!(epsg_from_wkt(""), None);
+    }
+
+    #[test]
+    fn epsg_from_wkt_should_follow_a_compound_crs_horizontal_part() {
+        let wkt1 = format!(
+            r#"COMPD_CS["UTM 55S + AHD height",{UTM_WKT1},VERT_CS["AHD height",VERT_DATUM["Australian Height Datum",2005],AUTHORITY["EPSG","5711"]],AUTHORITY["EPSG","9999"]]"#
+        );
+        assert_eq!(epsg_from_wkt(&wkt1), Some(32755));
+        let bound = format!(r#"BOUNDCRS[SOURCECRS[{UTM_WKT2}],TARGETCRS[{GEOGRAPHIC_WKT2}]]"#);
+        assert_eq!(epsg_from_wkt(&bound), Some(32755));
+    }
+
+    #[test]
+    fn epsg_from_geokeys_should_prefer_the_projected_crs() {
+        let projected = geokeys(&[[1024, 0, 1, 1], [2048, 0, 1, 4326], [3072, 0, 1, 32755]]);
+        assert_eq!(epsg_from_geokeys(&projected), Some(32755));
+        let geographic = geokeys(&[[1024, 0, 1, 2], [2048, 0, 1, 4326]]);
+        assert_eq!(epsg_from_geokeys(&geographic), Some(4326));
+        let user_defined = geokeys(&[[1024, 0, 1, 1], [3072, 0, 1, 32767]]);
+        assert_eq!(epsg_from_geokeys(&user_defined), None);
+        assert_eq!(epsg_from_geokeys(&[]), None);
+        assert_eq!(crs_epsg(None, Some(&projected)), Some(32755));
+        let wkt = format!("{UTM_WKT1}\0");
+        assert_eq!(
+            crs_epsg(Some(wkt.as_bytes()), Some(&geographic)),
+            Some(32755)
+        );
     }
 
     #[test]
