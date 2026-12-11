@@ -21,6 +21,7 @@ pub mod integrate;
 mod loader;
 mod lod;
 mod pick;
+pub mod raster;
 mod renderer;
 pub mod stac;
 mod subcloud;

@@ -13,6 +13,9 @@ copc-streaming = "0.2.0"
 # Reads survey points from CSV files (src/survey_points.rs).
 csv = "1.4.0"
 eframe = "0.36.2"
+# GeoKey directory, CRS and affine transform types for GeoTIFFs (src/raster/);
+# no dependencies of its own.
+geotiff-core = "=0.11.1"
 glam = { version = "0.34.1", features = ["bytemuck"] }
 # Already in the tree through eframe; decodes STAC thumbnails (src/app/thumbnails.rs).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -23,6 +26,11 @@ rfd = "0.17"
 # preserve_order keeps a settings file's keys where they were when one is saved.
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 thiserror = "2.0.21"
+# Reads GeoTIFF/COG tiles and strips from any random-access source, so rasters
+# stream over the same blocking ureq client as COPC (src/raster/). Synchronous,
+# pure Rust; no rayon (callers have their own threads), JPEG and ZSTD on top
+# of the always-on Deflate, LZW, PackBits and LERC.
+tiff-reader = { version = "=0.11.1", default-features = false, features = ["jpeg", "zstd"] }
 # No gzip: compressing an already-compressed LAZ range only adds work.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2.5.8"
