@@ -5,7 +5,7 @@ use eframe::egui;
 
 use crate::camera::OrbitCamera;
 use crate::classification::ClassMask;
-use crate::cloud::PerCloud;
+use crate::cloud::{LayerId, PerCloud};
 use crate::difference::DifferenceStyle;
 use crate::filter::PointFilter;
 use crate::gizmo;
@@ -97,6 +97,7 @@ pub(crate) fn point_style(
         dimension: dimension.cloned(),
         grid: grid_style(&settings.grid, clouds, theme),
         filters: settings.filters.clone(),
+        clouds: clouds.drawn_ids(),
     }
 }
 
@@ -123,6 +124,8 @@ pub(crate) struct MapColors {
     pub(crate) classes: ClassMask,
     pub(crate) dimension: Option<DimensionStyle>,
     pub(crate) filters: Vec<PointFilter>,
+    /// The clouds drawn as A and B.
+    pub(crate) clouds: PerCloud<LayerId>,
 }
 
 /// Point style for the subcloud map: its own size and shading from `map`,
@@ -143,6 +146,7 @@ pub(crate) fn map_point_style(
         classes,
         dimension,
         filters,
+        clouds,
     } = colors;
     PointStyle {
         size_px: map.point_size * pixels_per_point,
@@ -162,6 +166,7 @@ pub(crate) fn map_point_style(
         // A small overview with the subcloud drawn over it: no grid.
         grid: None,
         filters,
+        clouds,
     }
 }
 
@@ -179,6 +184,7 @@ impl Scene<'_> {
             classes: self.settings.class_filter(),
             dimension: self.dimension.cloned(),
             filters: self.settings.filters.clone(),
+            clouds: clouds.drawn_ids(),
         };
         map_point_style(self.map_style, colors, pixels_per_point, self.theme)
     }
@@ -380,7 +386,7 @@ pub(crate) fn show_gizmo(
         egui::Vec2::splat(gizmo::SIZE),
     );
     let colors = scene.theme.axis_colors();
-    gizmo::show(ui, rect, camera, colors, scene.clouds.a.info.crs);
+    gizmo::show(ui, rect, camera, colors, scene.clouds.as_ref().a.info.crs);
 }
 
 /// The part of a view of `rect` that an image of `aspect` (width / height)
@@ -408,6 +414,7 @@ mod tests {
             classes: ClassMask::ALL,
             dimension: None,
             filters: Vec::new(),
+            clouds: PerCloud::both(LayerId(0)),
         };
         map_point_style(&settings.map, colors, 2.0, &Theme::default())
     }

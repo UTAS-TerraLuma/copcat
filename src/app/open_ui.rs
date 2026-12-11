@@ -41,7 +41,7 @@ pub(crate) fn menu_bar(
                 ),
                 (
                     Command::CloseComparison,
-                    "Close the second cloud, leaving the first",
+                    "Stop comparing, showing A alone (B stays open)",
                 ),
             ];
             for (command, hover) in compare {

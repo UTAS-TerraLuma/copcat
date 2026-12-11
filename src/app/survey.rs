@@ -16,7 +16,7 @@ use crate::survey_points::{self, SurveyLayer, SurveyPoint, Table};
 
 use super::survey_import::{ImportDialog, ImportOutcome};
 use super::toasts::Severity;
-use super::{LoadState, Mode, ViewerApp};
+use super::{Mode, ViewerApp};
 
 /// How much Zoom to shows around a point: half the view's height at it, in
 /// metres.
@@ -115,7 +115,8 @@ impl ViewerApp {
     /// looks now, close enough to see the cloud a few metres around, and
     /// selects it.
     pub(super) fn zoom_to_point(&mut self, at: PointRef) {
-        let (LoadState::Open(session), Some(point)) = (&self.state, self.survey.point(at)) else {
+        let (Some(session), Some(point)) = (self.layers.current_session(), self.survey.point(at))
+        else {
             return;
         };
         let target = survey_points::to_local(point, session.info.origin);

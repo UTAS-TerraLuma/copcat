@@ -49,12 +49,13 @@ pub struct CloudInfo {
     pub bounds_max: [f64; 3],
     /// Where local coordinates start: every position on the GPU is relative
     /// to this. The octree's centre for a cloud opened on its own, and the
-    /// primary cloud's for a cloud compared with it, so both share one frame.
+    /// viewer's frame (the first cloud's centre) for every cloud opened
+    /// beside it, so they all share one frame.
     ///
     /// Georeferenced coordinates (e.g. UTM eastings of ~600,000 m) only keep
     /// ~6 cm of precision in an `f32`, which the GPU needs. Subtracting the
     /// origin in `f64` first keeps sub-millimetre precision near the origin,
-    /// so a compared cloud stays precise as long as it overlaps the primary.
+    /// so a cloud stays precise as long as it's near the frame's origin.
     pub origin: [f64; 3],
     /// Centre of the file's own COPC octree, in the file's coordinates.
     pub octree_centre: [f64; 3],
@@ -143,15 +144,20 @@ impl CloudInfo {
     }
 }
 
-/// Which of the open clouds something belongs to. Up to two clouds are open
-/// at once, in one coordinate frame: the primary cloud and one to compare
-/// with it.
+/// One of the open layers (so far, only point clouds). Each layer opened in
+/// a session gets its own, never reused, so the renderer can keep the nodes
+/// of every open cloud apart, shown or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LayerId(pub u32);
+
+/// Which part a cloud plays in what's drawn. Any number of clouds can be
+/// open, all in one coordinate frame, but at most two are drawn at once:
+/// the one being looked at (A) and, while comparing, a second one (B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CloudSlot {
-    /// The primary cloud, opened first. Its octree centre is the origin of
-    /// local coordinates.
+    /// The cloud shown, or the first of the two compared.
     A,
-    /// The comparison cloud, decoded in A's frame.
+    /// The cloud compared with A.
     B,
 }
 
@@ -206,12 +212,12 @@ impl<T> IndexMut<CloudSlot> for PerCloud<T> {
 /// A node of one of the open clouds: what the renderer keeps nodes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId {
-    pub cloud: CloudSlot,
+    pub cloud: LayerId,
     pub key: VoxelKey,
 }
 
 impl NodeId {
-    pub fn new(cloud: CloudSlot, key: VoxelKey) -> Self {
+    pub fn new(cloud: LayerId, key: VoxelKey) -> Self {
         Self { cloud, key }
     }
 }

@@ -13,7 +13,7 @@
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
 use crate::camera::{Projection, ViewPreset};
-use crate::cloud::CloudSlot;
+use crate::cloud::{CloudSlot, LayerId, PerCloud};
 use crate::subcloud::ShapeKind;
 
 use super::Mode;
@@ -33,18 +33,36 @@ pub(crate) enum Command {
     /// List the data sources in the command palette, to browse one or add
     /// a STAC source.
     BrowseSources,
-    /// Open a COPC file path or URL to compare with the open cloud, in its
-    /// coordinates, replacing any cloud compared already.
+    /// Open a COPC file path or URL beside the others and compare the cloud
+    /// shown with it, in place of any cloud compared already.
     CompareSource(String),
-    /// Choose a file to compare with the open cloud.
+    /// Choose a file to compare with the cloud shown.
     CompareWithFile,
-    /// Type a URL or path to compare with the open cloud, in the command
+    /// Type a URL or path to compare with the cloud shown, in the command
     /// palette.
     CompareWithUrl,
-    /// Close the cloud being compared, or stop opening it.
+    /// Stop comparing: show A alone. B stays open.
     CloseComparison,
-    /// Show or hide one of the open clouds.
+    /// Show or hide one of the two clouds compared (A alone, if only it is
+    /// drawn).
     ToggleLayer(CloudSlot),
+    /// Show this open cloud alone.
+    ShowLayer(LayerId),
+    /// Show the next open cloud alone, in the Layers section's order.
+    NextLayer,
+    /// Show the open cloud before this one alone.
+    PreviousLayer,
+    /// List the open clouds in the command palette, to show one.
+    PickLayer,
+    /// Close this layer, or stop opening it.
+    CloseLayer(LayerId),
+    /// Close the cloud shown (A, while comparing).
+    CloseCurrentLayer,
+    /// Compare two open clouds: draw `a` and `b` together.
+    ComparePair(PerCloud<LayerId>),
+    /// List the other open clouds in the command palette, to compare the
+    /// one shown with one.
+    PickComparison,
     /// Switch modes. Subcloud mode returns to the last subcloud drawn.
     SetMode(Mode),
     /// Pick a subcloud tool: the next drag on the explore view draws this
@@ -183,7 +201,9 @@ const fn info(
 impl Command {
     /// Every command that needs no argument: what a settings file's
     /// keybindings can name. Leaves out [`Command::OpenSource`] and
-    /// [`Command::CompareSource`], which need a source,
+    /// [`Command::CompareSource`], which need a source, those that need a
+    /// layer ([`Command::ShowLayer`], [`Command::CloseLayer`] and
+    /// [`Command::ComparePair`]),
     /// [`Command::AddPoints`], which needs a path, and
     /// [`Command::ZoomToPoint`], which needs a point.
     pub(crate) fn all() -> Vec<Self> {
@@ -196,6 +216,13 @@ impl Command {
             Self::CloseComparison,
         ];
         commands.extend(CloudSlot::ALL.map(Self::ToggleLayer));
+        commands.extend([
+            Self::NextLayer,
+            Self::PreviousLayer,
+            Self::PickLayer,
+            Self::PickComparison,
+            Self::CloseCurrentLayer,
+        ]);
         commands.extend([Self::SetMode(Mode::Explore), Self::SetMode(Mode::Subcloud)]);
         commands.extend(ShapeKind::ALL.map(Self::SubcloudTool));
         commands.extend([Self::CancelSubcloudTool, Self::CloseSubcloud]);
@@ -248,8 +275,13 @@ impl Command {
             Self::AddPointsDialog,
             Self::AddPointsFromPath,
             Self::TogglePointsPanel,
+            Self::NextLayer,
+            Self::PreviousLayer,
+            Self::PickLayer,
+            Self::CloseCurrentLayer,
             Self::CompareWithFile,
             Self::CompareWithUrl,
+            Self::PickComparison,
             Self::CloseComparison,
             Self::ToggleLayer(CloudSlot::A),
             Self::ToggleLayer(CloudSlot::B),
@@ -320,6 +352,25 @@ impl Command {
             Self::ToggleLayer(CloudSlot::B) => {
                 info("layers.toggle_b", "Show or hide cloud B", None)
             }
+            Self::ShowLayer(_) => info("layers.show", "Show cloud", None),
+            Self::NextLayer => info(
+                "layers.next",
+                "Next cloud",
+                Some(KeyboardShortcut::new(Modifiers::COMMAND, Key::Tab)),
+            ),
+            Self::PreviousLayer => info(
+                "layers.previous",
+                "Previous cloud",
+                Some(KeyboardShortcut::new(
+                    Modifiers::COMMAND.plus(Modifiers::SHIFT),
+                    Key::Tab,
+                )),
+            ),
+            Self::PickLayer => info("layers.pick", "Switch to cloud…", None),
+            Self::CloseLayer(_) => info("layers.close", "Close cloud", None),
+            Self::CloseCurrentLayer => info("layers.close_current", "Close the cloud shown", None),
+            Self::ComparePair(_) => info("compare.pair", "Compare two clouds", None),
+            Self::PickComparison => info("compare.with_open", "Compare with an open cloud…", None),
             Self::SetMode(Mode::Explore) => info("mode.explore", "Explore mode", None),
             Self::SetMode(Mode::Subcloud) => info("mode.subcloud", "Return to the subcloud", None),
             Self::SubcloudTool(ShapeKind::Line) => {
@@ -526,6 +577,12 @@ mod tests {
         let mut commands = Command::all();
         commands.push(Command::OpenSource("site.copc.laz".to_owned()));
         commands.push(Command::CompareSource("other.copc.laz".to_owned()));
+        commands.push(Command::ShowLayer(LayerId(0)));
+        commands.push(Command::CloseLayer(LayerId(0)));
+        commands.push(Command::ComparePair(PerCloud {
+            a: LayerId(0),
+            b: LayerId(1),
+        }));
         commands.push(Command::PreviewTheme("graphite-light"));
         commands.push(Command::SetTheme("graphite-light"));
         commands.extend(
@@ -604,6 +661,36 @@ mod tests {
             let command = Command::from_id(id).unwrap_or_else(|| panic!("no command {id}"));
             assert!(in_palette(&command), "{id} isn't listed");
         }
+    }
+
+    #[test]
+    fn the_palette_should_list_switching_between_clouds() {
+        for id in [
+            "layers.next",
+            "layers.previous",
+            "layers.pick",
+            "layers.close_current",
+            "compare.with_open",
+        ] {
+            let command = Command::from_id(id).unwrap_or_else(|| panic!("no command {id}"));
+            assert!(in_palette(&command), "{id} isn't listed");
+        }
+    }
+
+    #[test]
+    fn ctrl_tab_should_show_the_next_cloud_and_ctrl_shift_tab_the_previous() {
+        let keymap = Keymap::default();
+        assert_eq!(
+            keymap.shortcut("layers.next"),
+            Some(KeyboardShortcut::new(Modifiers::COMMAND, Key::Tab))
+        );
+        assert_eq!(
+            keymap.shortcut("layers.previous"),
+            Some(KeyboardShortcut::new(
+                Modifiers::COMMAND.plus(Modifiers::SHIFT),
+                Key::Tab
+            ))
+        );
     }
 
     #[test]

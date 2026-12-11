@@ -245,7 +245,7 @@ pub(crate) fn prepare(
         .any(|layer| layer.visible && !layer.draw_on_top);
     let (discs, probes) = if any {
         let view_projection = camera.view_projection(area.rect.aspect_ratio());
-        let origin = scene.clouds.a.info.origin;
+        let origin = scene.clouds.as_ref().a.info.origin;
         let markers = markers(survey, origin, view_projection, area.rect, footprint);
         occluded_discs(survey, &markers, camera, area.rect, area.pixels_per_point)
     } else {
@@ -282,7 +282,7 @@ pub(crate) fn show(
         ui.ctx().request_repaint();
     }
     let view_projection = camera.view_projection(area.rect.aspect_ratio());
-    let origin = scene.clouds.a.info.origin;
+    let origin = scene.clouds.as_ref().a.info.origin;
     let markers = markers(
         survey,
         origin,

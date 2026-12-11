@@ -81,7 +81,7 @@ impl CloudFacts {
                     .map(|session| {
                         format!(
                             "{} ({}) has no {}, so it's drawn grey.",
-                            session.slot.label(),
+                            clouds.slot_of(session).label(),
                             file_name(&session.info.source),
                             style.dimension.label(),
                         )
@@ -93,7 +93,7 @@ impl CloudFacts {
                 .map(|session| {
                     let name = format!(
                         "{} ({})",
-                        session.slot.label(),
+                        clouds.slot_of(session).label(),
                         file_name(&session.info.source)
                     );
                     (name, session.filterable())

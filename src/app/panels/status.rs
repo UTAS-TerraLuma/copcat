@@ -6,9 +6,8 @@ use std::f32::consts::TAU;
 
 use eframe::egui;
 
-use crate::app::clouds::Clouds;
 use crate::app::commands::Command;
-use crate::app::{CompareState, LoadState};
+use crate::app::layers::{CloudState, Layers};
 use crate::format::format_count;
 use crate::renderer::PointRenderer;
 use crate::theme::Theme;
@@ -27,35 +26,35 @@ struct Status {
 }
 
 impl Status {
-    /// The status of the primary cloud's `state`, adding in the comparison
-    /// cloud's (`compare`) once the primary is open (`clouds`).
-    fn of(
-        state: &LoadState,
-        compare: &CompareState,
-        clouds: Option<Clouds<'_>>,
-        renderer: &PointRenderer,
-    ) -> Self {
-        match (state, clouds) {
-            (LoadState::Opening { .. }, _) => Self {
+    /// The status of the current cloud in `layers`, adding in the other
+    /// clouds' failures, and their opening, once it's open.
+    fn of(layers: &Layers, renderer: &PointRenderer) -> Self {
+        let Some(current) = layers.current_cloud() else {
+            return Self::default();
+        };
+        match (&current.state, layers.clouds()) {
+            (CloudState::Waiting | CloudState::Opening(_), _) => Self {
                 opening: true,
                 ..Self::default()
             },
-            (LoadState::Open(_), Some(clouds)) => {
-                let last_error = clouds.all().find_map(|session| session.last_error.as_ref());
-                let failed = clouds.all().map(|session| session.failed.len()).sum();
+            (CloudState::Open(_), Some(clouds)) => {
+                let last_error = clouds
+                    .every()
+                    .find_map(|session| session.last_error.as_ref());
+                let failed = clouds.every().map(|session| session.failed.len()).sum();
                 Self {
-                    opening: matches!(compare, CompareState::Opening { .. }),
+                    opening: layers.any_opening(),
                     drawn: Some(clouds.drawn_points(renderer)),
-                    waiting: clouds.all().map(|session| session.requested.len()).sum(),
+                    waiting: clouds.every().map(|session| session.requested.len()).sum(),
                     failed: last_error.map(|error| (failed, error.clone())),
                     ..Self::default()
                 }
             }
-            (LoadState::Failed { .. }, _) => Self {
+            (CloudState::Failed { .. }, _) => Self {
                 open_failed: true,
                 ..Self::default()
             },
-            (LoadState::Idle | LoadState::Open(_), _) => Self::default(),
+            (CloudState::Open(_), None) => Self::default(),
         }
     }
 }
@@ -65,14 +64,12 @@ impl Status {
 /// so the panels above don't move.
 pub(crate) fn status_bar(
     ui: &mut egui::Ui,
-    state: &LoadState,
-    compare: &CompareState,
-    clouds: Option<Clouds<'_>>,
+    layers: &Layers,
     renderer: &PointRenderer,
     theme: &Theme,
     commands: &mut Vec<Command>,
 ) {
-    let status = Status::of(state, compare, clouds, renderer);
+    let status = Status::of(layers, renderer);
     status_line(ui, &status, theme, commands);
 }
 

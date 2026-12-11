@@ -22,13 +22,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Open a COPC point cloud (a URL or a file path) in a new viewer window,
+    /// Open COPC point clouds (URLs or file paths) in a new viewer window,
     /// or an empty window to open one from.
+    ///
+    /// The first cloud is shown; the others are opened beside it, to switch
+    /// to from the Layers section or with Ctrl+Tab.
     Open {
-        source: Option<String>,
-        /// A second COPC file path or URL to compare with the first, in its
-        /// coordinates, once it has opened.
-        #[arg(long, value_name = "SOURCE", requires = "source")]
+        sources: Vec<String>,
+        /// Another COPC file path or URL to compare with the first, in the
+        /// same coordinates.
+        #[arg(long, value_name = "SOURCE", requires = "sources")]
         compare: Option<String>,
         #[command(flatten)]
         heights: copcat::HeightSettings,
@@ -64,12 +67,12 @@ fn main() -> ExitCode {
         copcat::integrate::register_on_first_run();
     }
     let result = match command {
-        None => open(None, None, &copcat::HeightSettings::default()),
+        None => open(&[], None, &copcat::HeightSettings::default()),
         Some(Commands::Open {
-            source,
+            sources,
             compare,
             heights,
-        }) => open(source.as_deref(), compare.as_deref(), &heights),
+        }) => open(&sources, compare.as_deref(), &heights),
         Some(Commands::Render(args)) => copcat::render(&args),
         Some(Commands::Update) => update(),
         Some(Commands::Integrate { remove }) => integrate(remove),
@@ -83,18 +86,15 @@ fn main() -> ExitCode {
     }
 }
 
-/// Starts `copcat-viewer`, on `source` if there is one (comparing `compare`
-/// with it, if given), and returns without waiting for it.
+/// Starts `copcat-viewer` on `sources` (comparing `compare` with the first,
+/// if given), and returns without waiting for it.
 fn open(
-    source: Option<&str>,
+    sources: &[String],
     compare: Option<&str>,
     heights: &copcat::HeightSettings,
 ) -> Result<(), String> {
     let viewer = sibling_path("copcat-viewer")?;
     let mut command = Command::new(&viewer);
-    if let Some(source) = source {
-        command.arg(source);
-    }
     if let Some(compare) = compare {
         // `=` so a source can't be read as a flag.
         command.arg(format!("--compare={compare}"));
@@ -102,6 +102,11 @@ fn open(
     // `=` so a dimension name can't be read as a flag.
     command.arg(format!("--elevation={}", heights.elevation));
     command.arg(format!("--hag={}", heights.hag));
+    if !sources.is_empty() {
+        // Last, after `--`, so a source can't be read as a flag.
+        command.arg("--");
+        command.args(sources);
+    }
     // Detach from our stdio: a caller that reads our output to the end (an
     // agent, a script) would otherwise wait until the window is closed.
     command
@@ -125,9 +130,11 @@ fn open(
     let child = command
         .spawn()
         .map_err(|e| format!("couldn't start {}: {e}", viewer.display()))?;
-    match source {
-        Some(source) => println!("Opened {source} in the viewer (pid {}).", child.id()),
-        None => println!("Opened the viewer (pid {}).", child.id()),
+    if sources.is_empty() {
+        println!("Opened the viewer (pid {}).", child.id());
+    } else {
+        let sources = sources.join(", ");
+        println!("Opened {sources} in the viewer (pid {}).", child.id());
     }
     Ok(())
 }

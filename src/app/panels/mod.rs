@@ -20,7 +20,7 @@ pub(crate) use display::{
     CloudFacts, FILTERS_HINT, filters_ui, rendering_ui, save_defaults_button,
 };
 pub(crate) use heights::{HeightsAction, heights_ui};
-pub(crate) use layers::{Comparison, layers_ui};
+pub(crate) use layers::{LayerRow, LayersView, RowStatus, layers_ui};
 pub(crate) use status::{spinner, status_bar};
 pub(crate) use view::{grid_ui, view_ui};
 pub(crate) use widgets::{

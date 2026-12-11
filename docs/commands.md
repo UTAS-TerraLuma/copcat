@@ -1,6 +1,6 @@
 # Commands
 
-Every command in copcat, as of 2026-12-08. The source of truth is
+Every command in copcat, as of 2026-12-11. The source of truth is
 `src/app/commands.rs`; if this list and the code disagree, the code is right.
 
 Shortcuts are the defaults. Ctrl is Cmd on a Mac. Any command, listed in the
@@ -32,7 +32,7 @@ Most of this list depends on your setup.
 | Item | What it does |
 |---|---|
 | Open `<what you typed>` | Shown first when the text is a URL or an existing file path |
-| Recent sources | Clouds opened this session |
+| Recent sources | Clouds opened this session; one still open is shown rather than opened again |
 | Your data sources | Each STAC source you've added; choosing one browses into it |
 | Load more… | Inside a data source, fetches the next page when there is one |
 | Refresh | Inside a data source, fetches its list again |
@@ -65,13 +65,23 @@ bound in `keybindings`.
 | Add survey points from path… (type the path in the palette) | | `points.add_path` | yes |
 | Toggle survey points panel (also **View**) | | `view.toggle_points` | yes |
 
+### Several clouds
+
+| Command | Shortcut | Id | In the palette |
+|---|---|---|---|
+| Next cloud (show the next open cloud alone) | Ctrl+Tab | `layers.next` | yes |
+| Previous cloud | Ctrl+Shift+Tab | `layers.previous` | yes |
+| Switch to cloud… (pick an open cloud by name) | | `layers.pick` | yes |
+| Close the cloud shown | | `layers.close_current` | yes |
+
 ### Comparing
 
 | Command | Shortcut | Id | In the palette |
 |---|---|---|---|
-| Compare with file… | | `compare.open` | yes |
+| Compare with file… (open another and compare with it) | | `compare.open` | yes |
 | Compare with URL… | | `compare.open_url` | yes |
-| Close comparison | | `compare.close` | yes |
+| Compare with an open cloud… (pick one by name) | | `compare.with_open` | yes |
+| Close comparison (show A alone; B stays open) | | `compare.close` | yes |
 | Show or hide cloud A | | `layers.toggle_a` | yes |
 | Show or hide cloud B | | `layers.toggle_b` | yes |
 

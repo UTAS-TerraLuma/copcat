@@ -6,7 +6,7 @@ use std::sync::mpsc::TryRecvError;
 
 use copc_streaming::VoxelKey;
 
-use crate::cloud::{CloudInfo, CloudSlot, NodeId};
+use crate::cloud::{CloudInfo, LayerId, NodeId};
 use crate::dimensions::{DimensionSamples, ScalarDimension};
 use crate::filter::{self, FilterDimension};
 use crate::heights::{HeightKind, HeightSource};
@@ -25,9 +25,9 @@ pub(crate) const FAILED_COLOR: [f32; 4] = [1.0, 0.2, 0.2, 1.0];
 
 /// An open cloud: the loader thread plus what the UI knows about each node.
 pub(crate) struct Session {
-    /// Which of the open clouds this is: its nodes on the GPU are kept
+    /// Which of the open layers this is: its nodes on the GPU are kept
     /// under this.
-    pub(crate) slot: CloudSlot,
+    pub(crate) id: LayerId,
     pub(crate) loader: Loader,
     pub(crate) info: CloudInfo,
     pub(crate) octree: Octree,
@@ -69,10 +69,10 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(loader: Loader, opened: OpenedCloud, slot: CloudSlot) -> Self {
+    pub(crate) fn new(loader: Loader, opened: OpenedCloud, id: LayerId) -> Self {
         let shown = opened.info.default_height();
         let mut session = Self {
-            slot,
+            id,
             loader,
             info: opened.info,
             octree: opened.octree,
@@ -150,7 +150,7 @@ impl Session {
 
     /// The renderer's name for this cloud's node `key`.
     pub(crate) fn id(&self, key: VoxelKey) -> NodeId {
-        NodeId::new(self.slot, key)
+        NodeId::new(self.id, key)
     }
 
     /// Whether node `key` is on the GPU, with the values of the dimensions
@@ -165,8 +165,8 @@ impl Session {
 
     /// The renderer's names for `keys`, nodes of this cloud.
     pub(crate) fn ids<'s>(&self, keys: &'s [VoxelKey]) -> impl Iterator<Item = NodeId> + 's {
-        let slot = self.slot;
-        keys.iter().map(move |key| NodeId::new(slot, *key))
+        let id = self.id;
+        keys.iter().map(move |key| NodeId::new(id, *key))
     }
 
     /// Uploads newly loaded nodes. Errors if the loader can't continue.

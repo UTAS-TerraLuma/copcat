@@ -75,6 +75,13 @@ copcat open path/to/cloud.copc.laz
 copcat open https://example.com/cloud.copc.laz
 ```
 
+Name several to open them all in one window, the first one shown (see
+[Several clouds](#several-clouds)):
+
+```sh
+copcat open 2023.copc.laz 2024.copc.laz 2025.copc.laz
+```
+
 Or run `copcat` on its own to open an empty viewer window, then use the **Open**
 menu to choose a file (**From file…**), paste a URL (**From URL…**) or browse a STAC
 catalog (**From STAC…**; see [Data sources](#data-sources)). Starting
@@ -166,14 +173,43 @@ copcat render cloud.copc.laz -o confident.png --color rgb \
   --filter "Confidence > 0.5" --filter "classification != 7"
 ```
 
+## Several clouds
+
+Opening a cloud while one is open (from the **Open** menu, quick open, a STAC
+source or the command line) opens it beside the others and shows it instead. One
+cloud is shown at a time. The **Layers** section, there once two are open, lists them
+in the order they were opened, each with its number of points and an X that closes
+it; click one's name to show it. **Ctrl+Tab** and **Ctrl+Shift+Tab** show the next
+and the previous, and **Switch to cloud…** in the command palette picks one by name.
+Quick open, given a cloud that's still open, shows it rather than opening it again.
+Closing the cloud shown shows the next one.
+
+The clouds share one coordinate system, so they must already be aligned. Switching to
+a cloud that's under the view keeps the view, so you can flick between surveys of the
+same place; one elsewhere is framed instead. The view's coordinates are relative to
+the first cloud opened (points are drawn in 32-bit floats, which are only good to a
+few millimetres within a few tens of kilometres), so switching to a cloud more than
+10 km away moves that origin to it and reopens the open clouds there.
+
+Only the cloud shown is read and drawn. The others keep the nodes already sent to the
+GPU while there's room, so switching back is quick, but they're the first to make way
+for the shown cloud's. Rendering settings, hidden classes and filters apply to every
+cloud; each cloud keeps the heights it was opened with (see
+[Elevation and height above ground](#elevation-and-height-above-ground)).
+
 ## Comparing two clouds
 
-With a cloud open, **File > Compare with file…** or **Compare with URL…** opens a
-second one over it, in the first one's coordinates, so the two must already be
-aligned (the same coordinate system). A **Layers** section then lists both, as A and
-B, each with a checkbox to show or hide it, and an X that closes B. Every view draws
-the clouds shown, sharing the point budget between them. Copcat warns if the two
-don't overlap at all. From the command line:
+Any two open clouds can be drawn together, as A and B. The **Compare** button on a
+cloud's row in the **Layers** section compares the cloud shown (A) with that one (B);
+**Compare with an open cloud…** in the command palette does the same.
+**File > Compare with file…** or **Compare with URL…** opens another cloud and
+compares the shown one with it. While comparing, the Layers section gives A and B a
+checkbox each, to show or hide it, and the other clouds buttons to compare them as A
+or B instead. Every view draws the clouds shown, sharing the point budget between
+them. Copcat warns if the two don't overlap at all. **Close comparison** goes back to
+showing A alone; B stays open. Closing either of the pair shows the other alone.
+
+From the command line, `--compare` compares the first cloud with another:
 
 ```sh
 copcat open before.copc.laz --compare after.copc.laz
@@ -229,7 +265,8 @@ out which is where from the extra dimensions' names:
 
 Under **Z position** in the Point cloud window, **Draw at** switches between the two.
 The cloud opens at whichever height is in Z. Under **Sources** you can say where
-each height is, and then click **Reload with these**. On the command line, use
+each height is, and then click **Reload with these**, which reopens the cloud shown;
+clouds opened after it use the same sources. On the command line, use
 `--elevation` and `--hag`. Each takes `z`, the name of an extra dimension, or
 `none`:
 
@@ -419,8 +456,12 @@ the subcloud tools and the views from each side). The commands are:
 | `points.add_path` | Add survey points from path… (type it in the palette) | |
 | `view.toggle_points` | Toggle survey points panel | |
 | `sources.list` | Browse STAC sources… | |
+| `layers.next`, `layers.previous` | Next cloud, Previous cloud | Ctrl+Tab, Ctrl+Shift+Tab |
+| `layers.pick` | Switch to cloud… (pick an open cloud in the palette) | |
+| `layers.close_current` | Close the cloud shown | |
 | `compare.open`, `compare.open_url` | Compare with file…, Compare with URL… | |
-| `compare.close` | Close comparison | |
+| `compare.with_open` | Compare with an open cloud… | |
+| `compare.close` | Close comparison (show A alone) | |
 | `layers.toggle_a`, `layers.toggle_b` | Show or hide cloud A or B | |
 | `mode.explore`, `mode.subcloud` | Explore or Subcloud mode | |
 | `subcloud.tool_line`, `subcloud.tool_circle`, `subcloud.tool_square` | Draw a line, circle or square subcloud | |
