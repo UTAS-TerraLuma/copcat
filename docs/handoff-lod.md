@@ -120,6 +120,23 @@ vertex shader projects it at each point's depth, halves it once per refinement t
 LOD made there, but never below the finest node drawn in that octant
 (`lod::finest_spacing`), then multiplies by Fill and clamps. Adaptive mode loads no
 finer than `2 × Min / Fill` px. Known artefacts: large flat discs show EDL rims
-("scales") up close; isolated points become blobs; where the budget cuts refinement,
+("scales") up close; where the budget cuts refinement,
 coarse nodes draw big points with visible octant seams; a parent's points can shrink
 over a sibling region whose finer nodes haven't loaded, leaving brief gaps.
+
+## Status (adaptive sizes of sparse and lone points)
+Fixed "individual points grow larger than clustered points" (tested on
+`tests/data/fixture-sparse.copc.laz`). Each node is measured on the loader thread
+(`lod::PointSpread`): its spacing ignores voxels holding a single point and is
+measured twice (outliers no longer stretch it), and nodes under 32 points take their
+level's; a 4 × 4 × 4 occupancy mask of where it has non-lone points; and two flags
+per point, packed above the class in the class buffer (slot 4 of every point
+pipeline): LONE (under 2 others within 2 node spacings) and DENSE (6 or more
+within 2 level spacings: the node is full there, so the nodes below hold more
+between its points). A parent's point shrinks to a finer node's spacing only if
+it's DENSE and that node has points in its cell (`lod::finest_spacing`); a LONE
+point has no floor at all, so it's drawn as the LOD would have refined it (at most
+Fill × target spacing). Known: a node's points that are only lone among its own
+points (e.g. a child holding a few overflow points beside its parent's) are drawn
+small next to their parent's big ones; thin features stored in a coarse node are
+drawn as fat as that node's surface spacing, as before.

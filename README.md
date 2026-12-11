@@ -559,7 +559,10 @@ Every key, with its default:
 
 Points are drawn `pointSize` pixels across by default. `"pointSizeMode": "adaptive"`
 draws each point `fill` times its spacing on screen instead, between `minPointSize`
-and `maxPointSize` (a `maxPointSize` below `minPointSize` is raised to it). Only
+and `maxPointSize` (a `maxPointSize` below `minPointSize` is raised to it). A point's
+spacing is how far apart the points around it are, counting the finer detail loaded
+there; a lone point, such as a bird or noise in the air, is drawn small rather than
+as big as the gaps around it. Only
 `pointSizeMode` picks the mode: a file that sets `fill` or `pointSize` without it
 keeps the mode it had (fixed, unless an earlier file chose adaptive), and the other
 mode's settings wait to be used in that mode.

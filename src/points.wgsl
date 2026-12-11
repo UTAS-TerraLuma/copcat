@@ -65,10 +65,16 @@ struct Node {
     // Which of the frame's drawn nodes this is, counting from 1: what
     // `fs_pick` reports a point of this node as.
     pick_id: u32,
+    // Half the side of the node's cube: an octant's side.
+    half_side: f32,
     // A uniform's array must start at a multiple of 16 bytes.
-    _padding1: u32,
-    _padding2: u32,
+    _padding: u32,
     filters: array<Filter, 4>,
+    // For each octant, where the nodes below it that `finest` counts have
+    // points: bit x + 4 y + 16 z of a 64-bit mask set for the cell x, y, z
+    // (each a quarter of the octant's side) from the octant's lowest corner.
+    // Each mask is two u32s, low half first, two octants to a vec4.
+    finer_cells: array<vec4<u32>, 4>,
 };
 
 // One filter, as it applies to the node's points.
@@ -88,11 +94,21 @@ const NO_VALUE_GREY = vec3<f32>(0.5, 0.5, 0.5);
 
 @group(1) @binding(0) var<uniform> node: Node;
 
-// Which quad corner, and which point, a vertex is.
+// Which quad corner, and which point, a vertex is, and the point's class
+// bits: its LAS class in the low 8 bits, then `LONE` and `DENSE`
+// (`class_bits` in renderer.rs).
 struct Ids {
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) point: u32,
+    @location(4) class_bits: u32,
 };
+
+// Set in `Ids::class_bits` for a point with too few others of its node near
+// it to be on a surface. `lod::LONE` << 8.
+const LONE = 256u;
+// Set for a point whose node holds as many points around it as its level
+// takes, so the nodes below hold more between them. `lod::DENSE` << 8.
+const DENSE = 512u;
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -124,9 +140,8 @@ fn vs_rgb(
 fn vs_class(
     ids: Ids,
     @location(0) position: vec3<f32>,
-    @location(1) classification: u32,
 ) -> VertexOutput {
-    return class_vertex(ids, position, position, classification);
+    return class_vertex(ids, position, position);
 }
 
 @vertex
@@ -161,10 +176,9 @@ fn vs_rgb_lifted(
 fn vs_class_lifted(
     ids: Ids,
     @location(0) position: vec3<f32>,
-    @location(1) classification: u32,
     @location(2) height: f32,
 ) -> VertexOutput {
-    return class_vertex(ids, vec3(position.xy, height), position, classification);
+    return class_vertex(ids, vec3(position.xy, height), position);
 }
 
 @vertex
@@ -208,13 +222,12 @@ fn vs_rgb_filtered(
 fn vs_class_filtered(
     ids: Ids,
     @location(0) position: vec3<f32>,
-    @location(1) classification: u32,
     @location(3) filter_values: vec4<f32>,
 ) -> VertexOutput {
     if fails_filters(filter_values) {
         return dropped();
     }
-    return class_vertex(ids, position, position, classification);
+    return class_vertex(ids, position, position);
 }
 
 @vertex
@@ -261,14 +274,13 @@ fn vs_rgb_lifted_filtered(
 fn vs_class_lifted_filtered(
     ids: Ids,
     @location(0) position: vec3<f32>,
-    @location(1) classification: u32,
     @location(2) height: f32,
     @location(3) filter_values: vec4<f32>,
 ) -> VertexOutput {
     if fails_filters(filter_values) {
         return dropped();
     }
-    return class_vertex(ids, vec3(position.xy, height), position, classification);
+    return class_vertex(ids, vec3(position.xy, height), position);
 }
 
 @vertex
@@ -358,9 +370,8 @@ fn class_vertex(
     ids: Ids,
     position: vec3<f32>,
     in_octree: vec3<f32>,
-    classification: u32,
 ) -> VertexOutput {
-    let entry = u.class_colors[min(classification, 255u)];
+    let entry = u.class_colors[ids.class_bits & 255u];
     if entry.w <= 0.0 {
         return dropped();
     }
@@ -369,7 +380,7 @@ fn class_vertex(
 
 // The point's diameter in pixels, when its clip-space w is `w`. Must match
 // `AdaptiveSize::diameter_px` in renderer.rs.
-fn diameter_px(w: f32, in_octree: vec3<f32>) -> f32 {
+fn diameter_px(w: f32, in_octree: vec3<f32>, class_bits: u32) -> f32 {
     let adaptive = u.adaptive;
     if adaptive.w <= 0.0 {
         return u.point_size;
@@ -379,15 +390,39 @@ fn diameter_px(w: f32, in_octree: vec3<f32>) -> f32 {
     // Finer nodes drawn in this point's octant add points between its
     // node's, so its neighbours are closer: halve the spacing once per
     // level the LOD refined here (until it was within the target), but not
-    // below the finest node actually drawn there.
-    let d = in_octree - node.centre;
-    let octant = select(0u, 1u, d.x >= 0.0) | select(0u, 2u, d.y >= 0.0)
-        | select(0u, 4u, d.z >= 0.0);
-    let finest_px = node.finest[octant / 4u][octant % 4u] * u.pixel_scale / max(w, 1e-6);
+    // below the finest node actually drawn there, where that has points.
+    // Only a dense point has finer nodes' points around it; a lone point
+    // has no surface around it to leave gaps in, so no floor at all.
     let halvings = max(ceil(log2(spacing_px / max(u.target_spacing, 1e-6))), 0.0);
     let refined = spacing_px * exp2(-halvings);
-    let spacing = min(spacing_px, max(refined, finest_px));
+    var floor_m = node.spacing;
+    if (class_bits & LONE) != 0u {
+        floor_m = 0.0;
+    } else if (class_bits & DENSE) != 0u {
+        floor_m = finest_spacing(in_octree);
+    }
+    let floor_px = floor_m * u.pixel_scale / max(w, 1e-6);
+    let spacing = min(spacing_px, max(refined, floor_px));
     return clamp(adaptive.x * spacing, adaptive.y, adaptive.z);
+}
+
+// The spacing of the finest node drawn around a point of this node at
+// `in_octree`, in metres: the finest below it in its octant if that has
+// points in its cell (`node.finer_cells`), else the node's own. Must match
+// `FinerBelow::floor_at` in lod.rs.
+fn finest_spacing(in_octree: vec3<f32>) -> f32 {
+    let d = in_octree - node.centre;
+    let upper = d >= vec3(0.0);
+    let octant = select(0u, 1u, upper.x) | select(0u, 2u, upper.y) | select(0u, 4u, upper.z);
+    // Where the point is in its octant, in quarters of its side.
+    let within = d + select(vec3(node.half_side), vec3(0.0), upper);
+    let xyz = vec3<u32>(clamp(floor(within / node.half_side * 4.0), vec3(0.0), vec3(3.0)));
+    let cell = xyz.x + 4u * xyz.y + 16u * xyz.z;
+    let word = node.finer_cells[octant / 2u][(octant % 2u) * 2u + cell / 32u];
+    if ((word >> (cell % 32u)) & 1u) == 0u {
+        return node.spacing;
+    }
+    return node.finest[octant / 4u][octant % 4u];
 }
 
 fn point_vertex(
@@ -411,7 +446,8 @@ fn point_vertex(
     let center = u.view_proj * vec4(position, 1.0);
     // Offset in NDC so the quad is the diameter in pixels whatever the depth.
     // Multiplying by w undoes the perspective divide the GPU applies afterwards.
-    let offset = corner * diameter_px(center.w, in_octree) / u.viewport_size * center.w;
+    let offset = corner * diameter_px(center.w, in_octree, ids.class_bits) / u.viewport_size
+        * center.w;
 
     out.clip_position = vec4(center.xy + offset, center.zw);
     out.corner = corner;
