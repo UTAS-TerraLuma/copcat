@@ -20,6 +20,7 @@ mod http_source;
 pub mod integrate;
 mod loader;
 mod lod;
+mod measure;
 mod pick;
 pub mod raster;
 mod raster_render;

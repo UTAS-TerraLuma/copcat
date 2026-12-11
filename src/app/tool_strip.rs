@@ -1,6 +1,7 @@
 //! Icon buttons painted with egui's painter (there's no icon font), and the
-//! subcloud tools' strip floating over the top-left of the explore view, as
-//! Blender's viewport toolbar does.
+//! tools' strip floating over the top-left of a 3D view, as Blender's
+//! viewport toolbar does: the subcloud tools (in Explore mode) and the
+//! measure tool.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Sense, Stroke, Vec2};
 
@@ -26,6 +27,8 @@ pub(crate) enum Icon {
     Shape(ShapeKind),
     /// An X, for closing something.
     Close,
+    /// A ruler, for measuring.
+    Ruler,
 }
 
 /// A square icon button taking `side` × `side` in `ui`'s layout. `label`
@@ -45,10 +48,21 @@ pub(crate) fn icon_button(
     response
 }
 
-/// Line, Circle and Square, stacked down a small panel over the top-left of
-/// `view` (the explore view's rect): pick one, then drag on the view to draw
-/// that subcloud. Clicking the picked one again puts it down. Pushes what's
-/// asked for to `commands`.
+/// Which tools the strip shows, and which is picked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StripTools {
+    /// Whether to show the subcloud tools: only Explore mode draws them.
+    pub(crate) subcloud_tools: bool,
+    /// The subcloud tool picked, if any.
+    pub(crate) picked: Option<ShapeKind>,
+    pub(crate) measuring: bool,
+}
+
+/// Line, Circle and Square if the subcloud tools are shown (Explore mode),
+/// then Measure, stacked down a small panel over the top-left of `view` (a
+/// 3D view's rect). Pick a subcloud tool, then drag on the view to draw that
+/// subcloud; pick Measure, then click on the view to measure. Clicking the
+/// picked one again puts it down. Pushes what's asked for to `commands`.
 ///
 /// Call after the 3D view's widget is registered: widgets registered later
 /// are on top, so the strip, not the view, gets the pointer over it. The
@@ -58,10 +72,16 @@ pub(crate) fn tool_strip(
     ui: &mut egui::Ui,
     theme: &Theme,
     view: Rect,
-    picked: Option<ShapeKind>,
+    tools: StripTools,
     commands: &mut Vec<Command>,
 ) {
-    let count = ShapeKind::ALL.len() as f32;
+    let shapes: &[ShapeKind] = if tools.subcloud_tools {
+        &ShapeKind::ALL
+    } else {
+        &[]
+    };
+    // And Measure.
+    let count = (shapes.len() + 1) as f32;
     let size = Vec2::new(
         BUTTON_SIZE + 2.0 * STRIP_PADDING,
         count * BUTTON_SIZE + (count + 1.0) * STRIP_PADDING,
@@ -79,13 +99,16 @@ pub(crate) fn tool_strip(
         Stroke::new(1.0, colors.stroke),
         egui::StrokeKind::Inside,
     );
-    for (at, shape) in ShapeKind::ALL.into_iter().enumerate() {
+    let button_rect = |at: usize| {
         let top = panel.top() + STRIP_PADDING + at as f32 * (BUTTON_SIZE + STRIP_PADDING);
-        let rect = Rect::from_min_size(
+        Rect::from_min_size(
             Pos2::new(panel.left() + STRIP_PADDING, top),
             Vec2::splat(BUTTON_SIZE),
-        );
-        let is_picked = picked == Some(shape);
+        )
+    };
+    for (at, &shape) in shapes.iter().enumerate() {
+        let rect = button_rect(at);
+        let is_picked = tools.picked == Some(shape);
         let response = ui.interact(rect, id.with(shape.label()), Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::selected(
@@ -111,6 +134,25 @@ pub(crate) fn tool_strip(
                 Command::SubcloudTool(shape)
             });
         }
+    }
+
+    let rect = button_rect(shapes.len());
+    let response = ui.interact(rect, id.with("measure"), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            tools.measuring,
+            "Measure",
+        )
+    });
+    paint_button(ui, theme, rect, &response, Icon::Ruler, tools.measuring);
+    let response = response.on_hover_text(
+        "Measure distances and heights (M). Click points on the cloud; double-click or \
+         Enter finishes. Esc puts the tool down.",
+    );
+    if response.clicked() {
+        commands.push(Command::MeasureTool);
     }
 }
 
@@ -166,6 +208,19 @@ fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             let cross = inner.shrink(inner.width() * 0.1);
             painter.line_segment([cross.left_top(), cross.right_bottom()], stroke);
             painter.line_segment([cross.left_bottom(), cross.right_top()], stroke);
+        }
+        Icon::Ruler => {
+            // A dimension line: bars at its ends and ticks along it.
+            let (from, to) = (inner.left_bottom(), inner.right_top());
+            painter.line_segment([from, to], stroke);
+            let across = (to - from).normalized().rot90() * (inner.width() * 0.2);
+            for end in [from, to] {
+                painter.line_segment([end - across, end + across], stroke);
+            }
+            for t in [0.25, 0.5, 0.75] {
+                let at = from + (to - from) * t;
+                painter.line_segment([at, at + across * 0.6], stroke);
+            }
         }
     }
 }

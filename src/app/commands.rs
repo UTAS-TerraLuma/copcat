@@ -75,6 +75,11 @@ pub(crate) enum Command {
     /// Drop the subcloud and go back to Explore mode, its camera where it
     /// was.
     CloseSubcloud,
+    /// Pick up the measure tool, or put it down: clicks on the 3D view
+    /// measure between points.
+    MeasureTool,
+    /// Remove every measurement.
+    ClearMeasurements,
     /// Look along one of the 3D view camera's axes.
     SetView(ViewPreset),
     SetProjection(Projection),
@@ -231,6 +236,7 @@ impl Command {
         commands.extend([Self::SetMode(Mode::Explore), Self::SetMode(Mode::Subcloud)]);
         commands.extend(ShapeKind::ALL.map(Self::SubcloudTool));
         commands.extend([Self::CancelSubcloudTool, Self::CloseSubcloud]);
+        commands.extend([Self::MeasureTool, Self::ClearMeasurements]);
         commands.extend(ViewPreset::ALL.map(Self::SetView));
         commands.extend([
             Self::SetProjection(Projection::Perspective),
@@ -299,6 +305,8 @@ impl Command {
             Self::ToggleEdl,
             Self::ToggleGrid,
             Self::ToggleHoverInfo,
+            Self::MeasureTool,
+            Self::ClearMeasurements,
         ];
         commands.extend(ColorMode::ALL.map(Self::SetColorMode));
         commands.extend([
@@ -396,6 +404,9 @@ impl Command {
                 info("subcloud.cancel_tool", "Cancel the subcloud tool", None)
             }
             Self::CloseSubcloud => info("subcloud.close", "Close the subcloud", None),
+            // Esc also puts it down, while it's picked.
+            Self::MeasureTool => info("measure.tool", "Measure distances and heights", key(Key::M)),
+            Self::ClearMeasurements => info("measure.clear", "Clear measurements", None),
             // Numpad-style view keys, as in Blender, with Ctrl for the
             // opposite view.
             Self::SetView(preset) => match preset {
@@ -703,6 +714,19 @@ mod tests {
                 Key::Tab
             ))
         );
+    }
+
+    #[test]
+    fn m_should_toggle_the_measure_tool_from_the_palette_too() {
+        let keymap = Keymap::default();
+        assert_eq!(
+            keymap.shortcut("measure.tool"),
+            Some(KeyboardShortcut::new(Modifiers::NONE, Key::M))
+        );
+        for id in ["measure.tool", "measure.clear"] {
+            let command = Command::from_id(id).unwrap_or_else(|| panic!("no command {id}"));
+            assert!(in_palette(&command), "{id} isn't listed");
+        }
     }
 
     #[test]
