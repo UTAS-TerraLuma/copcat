@@ -77,9 +77,9 @@ use connectors::ConnectorHub;
 use export_ui::{ExportContext, ExportJob, ImageExport, export_ui};
 use palette::{Palette, PaletteMode};
 use panels::{
-    CloudFacts, Comparison, Fold, HeightsAction, cloud_summary, diagnostics_ui, folding_section,
-    heights_ui, layers_ui, prop_control, rendering_ui, save_defaults_button, section, spinner,
-    status_bar, view_ui,
+    CloudFacts, Comparison, FILTERS_HINT, Fold, HeightsAction, cloud_summary, diagnostics_ui,
+    filters_ui, folding_section, heights_ui, layers_ui, prop_control, rendering_ui,
+    save_defaults_button, section, spinner, status_bar, view_ui,
 };
 use scene::{Scene, Viewports, explore_view};
 use session::Session;
@@ -380,14 +380,24 @@ impl ViewerApp {
     }
 
     /// Decodes the dimension being coloured by, if any, into the nodes of
-    /// the clouds that have it (and nothing into the others'), and works out
-    /// its range: as set, or from the values loaded so far.
+    /// the clouds that have it (and nothing into the others'), as well as
+    /// the dimensions filtered by, and works out the colouring's range: as
+    /// set, or from the values loaded so far.
     fn update_dimension(&mut self) {
+        // Filters set for clouds since closed, of dimensions none of those
+        // open has, would do nothing but take up a place.
+        if let Some(clouds) = self.clouds() {
+            let filterable = clouds.filterable();
+            self.settings
+                .view
+                .filters
+                .retain(|filter| filterable.contains(&filter.dimension));
+        }
         let wanted = self
             .clouds()
             .and_then(|clouds| clouds.dimension(&self.settings.view));
         if let Some(mut clouds) = clouds_mut(&mut self.state, &mut self.compare, self.visible) {
-            clouds.decode_dimension(wanted.as_ref());
+            clouds.decode(wanted.as_ref(), &self.settings.view.filters);
         }
         let (Some(dimension), Some(clouds)) = (wanted, self.clouds()) else {
             self.dimension = DimensionState::default();
@@ -571,6 +581,7 @@ impl ViewerApp {
             | Command::AddPointsFromPath
             | Command::AddPoints(_) => true,
             Command::TogglePointsPanel => !self.survey.layers.is_empty(),
+            Command::ClearFilters => !self.settings.view.filters.is_empty(),
             Command::ZoomToPoint(at) => is_open && self.survey.point(*at).is_some(),
             Command::SaveImage => {
                 is_open && !self.export.is_busy() && (self.visible.a || self.visible.b)
@@ -672,6 +683,7 @@ impl ViewerApp {
                 grid.enabled = !grid.enabled;
             }
             Command::SetColorMode(mode) => self.settings.view.color_mode = mode,
+            Command::ClearFilters => self.settings.view.filters.clear(),
             Command::SaveImage => self.save_image(ctx),
             Command::CopyCommandLine => self.copy_render_command(ctx),
             Command::RetryFailedNodes => {
@@ -781,9 +793,9 @@ impl ViewerApp {
                                 layers_ui(ui, theme, &session.info, comparison, visible, commands);
                             });
                         }
+                        let cloud = CloudFacts::of(clouds, dimension);
                         let rendering = Fold::new("rendering", "Rendering").default_open(true);
                         folding_section(ui, theme, rendering, |ui| {
-                            let cloud = CloudFacts::of(clouds, dimension);
                             rendering_ui(
                                 ui,
                                 &mut settings.view,
@@ -795,6 +807,12 @@ impl ViewerApp {
                                 save_defaults_button(ui, true, user_file.as_deref(), commands);
                             });
                         });
+                        let filters = Fold::new("filters", "Filters").default_open(true);
+                        folding_section(ui, theme, filters, |ui| {
+                            filters_ui(ui, &mut settings.view.filters, &cloud);
+                        })
+                        .header
+                        .on_hover_text(FILTERS_HINT);
                         let projection = Fold::new("projection", "Projection").default_open(true);
                         folding_section(ui, theme, projection, |ui| {
                             view_ui(ui, camera, &mut settings.view.grid, commands);

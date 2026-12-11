@@ -10,6 +10,7 @@ use eframe::egui;
 use crate::camera::OrbitCamera;
 use crate::dimensions::ScalarDimension;
 use crate::export::{self, CameraArgs, ColorArg, PointSizeArg, RenderArgs, StyleArgs};
+use crate::filter::{MAX_FILTERS, PointFilter};
 use crate::heights::HeightSettings;
 use crate::lod;
 use crate::subcloud::Footprint;
@@ -357,6 +358,12 @@ pub(crate) fn render_args(
                 .filter(|_| colouring_by_dimension)
                 .map(|dimension| dimension.name().to_owned()),
             dimension_range: settings.dimension_range.filter(|_| colouring_by_dimension),
+            filter: settings
+                .filters
+                .iter()
+                .take(MAX_FILTERS)
+                .map(PointFilter::expression)
+                .collect(),
             difference_depth: settings
                 .difference
                 .depth_enabled

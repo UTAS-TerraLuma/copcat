@@ -5,7 +5,10 @@
 // (a colour per LAS class, dropping hidden classes) or `vs_dimension` (viridis
 // ramp on a value per point). The `_lifted` variants draw each point
 // at a height from a separate buffer (one read from an extra dimension)
-// instead of its Z.
+// instead of its Z. The `_filtered` variants of each also take the point's
+// values of up to four dimensions filtered by, and drop the points that fail
+// the node's filters (`Node::filters`); nodes no filter applies to are drawn
+// with the plain ones.
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -56,6 +59,26 @@ struct Node {
     // The values at the ends of the ramp, less the node's offset (which
     // its values had taken off too).
     scalar_range: vec2<f32>,
+    // How many of `filters` apply: a point is drawn only if it passes them
+    // all. Only the `_filtered` entry points read them.
+    filter_count: u32,
+    // A uniform's array must start at a multiple of 16 bytes.
+    _padding0: u32,
+    _padding1: u32,
+    _padding2: u32,
+    filters: array<Filter, 4>,
+};
+
+// One filter, as it applies to the node's points.
+struct Filter {
+    // Which of the point's filter values it tests: 0 to 3.
+    column: u32,
+    // 0 >, 1 >=, 2 <, 3 <=, 4 =, 5 != (`Comparison::ALL` in filter.rs).
+    comparison: u32,
+    // What the value is compared with, less the column's offset in this
+    // node (which its values had taken off too).
+    value: f32,
+    _padding: f32,
 };
 
 // What points without a value are drawn in.
@@ -142,6 +165,149 @@ fn vs_dimension_lifted(
     @location(2) height: f32,
 ) -> VertexOutput {
     return dimension_vertex(vertex_index, vec3(position.xy, height), position, value);
+}
+
+// The same eight, filtered: each first drops the point if it fails a filter.
+
+@vertex
+fn vs_height_filtered(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(3) filter_values: vec4<f32>,
+) -> VertexOutput {
+    if fails_filters(filter_values) {
+        return dropped();
+    }
+    return height_vertex(vertex_index, position, position);
+}
+
+@vertex
+fn vs_rgb_filtered(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(3) filter_values: vec4<f32>,
+) -> VertexOutput {
+    if fails_filters(filter_values) {
+        return dropped();
+    }
+    return rgb_vertex(vertex_index, position, position, color);
+}
+
+@vertex
+fn vs_class_filtered(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) classification: u32,
+    @location(3) filter_values: vec4<f32>,
+) -> VertexOutput {
+    if fails_filters(filter_values) {
+        return dropped();
+    }
+    return class_vertex(vertex_index, position, position, classification);
+}
+
+@vertex
+fn vs_dimension_filtered(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) value: f32,
+    @location(3) filter_values: vec4<f32>,
+) -> VertexOutput {
+    if fails_filters(filter_values) {
+        return dropped();
+    }
+    return dimension_vertex(vertex_index, position, position, value);
+}
+
+@vertex
+fn vs_height_lifted_filtered(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(2) height: f32,
+    @location(3) filter_values: vec4<f32>,
+) -> VertexOutput {
+    if fails_filters(filter_values) {
+        return dropped();
+    }
+    return height_vertex(vertex_index, vec3(position.xy, height), position);
+}
+
+@vertex
+fn vs_rgb_lifted_filtered(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) height: f32,
+    @location(3) filter_values: vec4<f32>,
+) -> VertexOutput {
+    if fails_filters(filter_values) {
+        return dropped();
+    }
+    return rgb_vertex(vertex_index, vec3(position.xy, height), position, color);
+}
+
+@vertex
+fn vs_class_lifted_filtered(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) classification: u32,
+    @location(2) height: f32,
+    @location(3) filter_values: vec4<f32>,
+) -> VertexOutput {
+    if fails_filters(filter_values) {
+        return dropped();
+    }
+    return class_vertex(vertex_index, vec3(position.xy, height), position, classification);
+}
+
+@vertex
+fn vs_dimension_lifted_filtered(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) value: f32,
+    @location(2) height: f32,
+    @location(3) filter_values: vec4<f32>,
+) -> VertexOutput {
+    if fails_filters(filter_values) {
+        return dropped();
+    }
+    return dimension_vertex(vertex_index, vec3(position.xy, height), position, value);
+}
+
+// Whether a point whose filter values are `values` fails any of the node's
+// filters. Must match `PointFilter::keeps` in filter.rs.
+fn fails_filters(values: vec4<f32>) -> bool {
+    for (var i = 0u; i < min(node.filter_count, 4u); i++) {
+        let test = node.filters[i];
+        if !passes(values[min(test.column, 3u)], test.comparison, test.value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether `value` compares with `against` as `comparison` says (see `Filter`).
+// A NaN value, one that couldn't be read, never passes.
+fn passes(value: f32, comparison: u32, against: f32) -> bool {
+    if is_nan(value) {
+        return false;
+    }
+    switch comparison {
+        case 0u: { return value > against; }
+        case 1u: { return value >= against; }
+        case 2u: { return value < against; }
+        case 3u: { return value <= against; }
+        case 4u: { return value == against; }
+        default: { return value != against; }
+    }
+}
+
+// Tested on the bits: compilers may assume floats are never NaN, and fold
+// `value != value` to false.
+fn is_nan(value: f32) -> bool {
+    let bits = bitcast<u32>(value);
+    return (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u;
 }
 
 // `position` is where the point is drawn; `in_octree` is where it is in the

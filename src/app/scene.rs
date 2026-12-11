@@ -7,6 +7,7 @@ use crate::camera::OrbitCamera;
 use crate::classification::ClassMask;
 use crate::cloud::PerCloud;
 use crate::difference::DifferenceStyle;
+use crate::filter::PointFilter;
 use crate::gizmo;
 use crate::grid::GridStyle;
 use crate::heights::HeightKind;
@@ -95,6 +96,7 @@ pub(crate) fn point_style(
         classes: settings.class_filter(),
         dimension: dimension.cloned(),
         grid: grid_style(&settings.grid, clouds, theme),
+        filters: settings.filters.clone(),
     }
 }
 
@@ -120,11 +122,13 @@ pub(crate) struct MapColors {
     pub(crate) difference: Option<DifferenceStyle>,
     pub(crate) classes: ClassMask,
     pub(crate) dimension: Option<DimensionStyle>,
+    pub(crate) filters: Vec<PointFilter>,
 }
 
 /// Point style for the subcloud map: its own size and shading from `map`,
 /// whatever the 3D view's are, coloured like the 3D view (`colors`: by
-/// `color`, or `difference` if set, drawing the same `classes`). Nothing is
+/// `color`, or `difference` if set, drawing the same `classes` and only the
+/// points that pass the same `filters`). Nothing is
 /// clipped: the map shows the whole cloud around the subcloud.
 pub(crate) fn map_point_style(
     map: &MapStyleSettings,
@@ -138,6 +142,7 @@ pub(crate) fn map_point_style(
         difference,
         classes,
         dimension,
+        filters,
     } = colors;
     PointStyle {
         size_px: map.point_size * pixels_per_point,
@@ -156,6 +161,7 @@ pub(crate) fn map_point_style(
         dimension,
         // A small overview with the subcloud drawn over it: no grid.
         grid: None,
+        filters,
     }
 }
 
@@ -172,6 +178,7 @@ impl Scene<'_> {
             difference: clouds.difference(self.settings, pixels_per_point, self.theme),
             classes: self.settings.class_filter(),
             dimension: self.dimension.cloned(),
+            filters: self.settings.filters.clone(),
         };
         map_point_style(self.map_style, colors, pixels_per_point, self.theme)
     }
@@ -400,6 +407,7 @@ mod tests {
             difference: None,
             classes: ClassMask::ALL,
             dimension: None,
+            filters: Vec::new(),
         };
         map_point_style(&settings.map, colors, 2.0, &Theme::default())
     }

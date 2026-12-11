@@ -66,6 +66,8 @@ pub(crate) enum Command {
     /// Turn the grid behind the points in orthographic views on or off.
     ToggleGrid,
     SetColorMode(ColorMode),
+    /// Remove every filter, so all points are drawn again.
+    ClearFilters,
     /// Save the 3D view as a PNG, once the detail for it has loaded.
     SaveImage,
     /// Copy a `copcat render` command for the 3D view.
@@ -208,6 +210,7 @@ impl Command {
         ]);
         commands.extend(ColorMode::ALL.map(Self::SetColorMode));
         commands.extend([
+            Self::ClearFilters,
             Self::SaveImage,
             Self::CopyCommandLine,
             Self::RetryFailedNodes,
@@ -259,6 +262,7 @@ impl Command {
         ];
         commands.extend(ColorMode::ALL.map(Self::SetColorMode));
         commands.extend([
+            Self::ClearFilters,
             Self::SaveImage,
             Self::CopyCommandLine,
             Self::RetryFailedNodes,
@@ -379,6 +383,7 @@ impl Command {
                 "Colour by difference between the clouds",
                 None,
             ),
+            Self::ClearFilters => info("display.clear_filters", "Clear filters", None),
             Self::SaveImage => info("export.save_image", "Save image…", command_key(Key::S)),
             Self::CopyCommandLine => info("export.copy_command", "Copy render command", None),
             Self::RetryFailedNodes => info("view.retry_failed_nodes", "Retry failed nodes", None),

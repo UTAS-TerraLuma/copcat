@@ -136,6 +136,36 @@ copcat render cloud.copc.laz -o confidence.png --color dimension \
   --dimension Confidence --dimension-range=0.2,0.9
 ```
 
+## Filtering points
+
+Filters draw only the points whose value of a dimension compares with a number, such
+as `Confidence > 0.5` or `classification != 7`, whatever they're coloured by. A filter
+can test the classification or any dimension the **Dimension** drop-down lists, with
+`>`, `>=`, `<`, `<=`, `=` or `!=`. Up to four apply at once, and a point is drawn only
+if it passes them all. Like hidden classes, filtered-out points aren't drawn at all, in
+any view or saved image, so they don't shade their neighbours or hide survey points, and
+the Difference colouring compares only the points left. When comparing, the filters
+apply to both clouds, except that a cloud without a filter's dimension isn't filtered
+by it. Only the dimensions filtered by are read from the file: changing a filter's
+comparison or number doesn't read the points again.
+
+In the viewer, the **Filters** section, below **Rendering**, has a row for each
+filter: the dimension it tests, the comparison and the number (type any number, or
+drag it), with **✕** to remove it. **Add filter** adds one that hides nothing yet
+(`Classification ≥ 0`): choose its dimension, comparison and number from there. When comparing, the panel says which cloud a filter doesn't apply to. **Clear
+filters** in the command palette removes them all. Filters last until the viewer
+closes: they're of a file's own dimensions, so they aren't saved in the settings files,
+not even by **Save as defaults**, and **Copy as command** writes them as `--filter`.
+
+From the command line, `--filter` takes a dimension (as `--dimension` names it, or
+`classification`), a comparison and a number, and can be repeated up to four times;
+the comparison can also be written `gt`, `ge`, `lt`, `le`, `eq` or `ne`:
+
+```sh
+copcat render cloud.copc.laz -o confident.png --color rgb \
+  --filter "Confidence > 0.5" --filter "classification != 7"
+```
+
 ## Comparing two clouds
 
 With a cloud open, **File > Compare with file…** or **Compare with URL…** opens a
@@ -407,6 +437,7 @@ the subcloud tools and the views from each side). The commands are:
 | `display.toggle_edl` | Toggle eye-dome lighting | |
 | `display.toggle_grid` | Toggle grid in orthographic views | |
 | `display.color_height`, `display.color_rgb`, `display.color_class`, `display.color_dimension`, `display.color_difference` | Colour by height, RGB, classification, a dimension (intensity, …), difference between the clouds | |
+| `display.clear_filters` | Clear filters | |
 | `export.save_image` | Save image… | Ctrl+S |
 | `export.copy_command` | Copy render command | |
 | `settings.open` | Settings… (the Settings window) | |

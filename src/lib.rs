@@ -11,6 +11,7 @@ mod crs;
 mod difference;
 mod dimensions;
 mod export;
+pub mod filter;
 mod format;
 mod gizmo;
 mod grid;

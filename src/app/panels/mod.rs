@@ -16,7 +16,9 @@ mod widgets;
 
 pub(crate) use cloud_info::cloud_summary;
 pub(crate) use diagnostics::diagnostics_ui;
-pub(crate) use display::{CloudFacts, rendering_ui, save_defaults_button};
+pub(crate) use display::{
+    CloudFacts, FILTERS_HINT, filters_ui, rendering_ui, save_defaults_button,
+};
 pub(crate) use heights::{HeightsAction, heights_ui};
 pub(crate) use layers::{Comparison, layers_ui};
 pub(crate) use status::{spinner, status_bar};

@@ -532,6 +532,8 @@ type Parser<'a> = Box<dyn 'a + Fn(&str) -> Option<f64>>;
 pub(crate) struct NumberField<'a> {
     get_set: GetSetValue<'a>,
     range: RangeInclusive<f64>,
+    /// What a drag spans, if not `range`.
+    drag_range: Option<RangeInclusive<f64>>,
     name: &'a str,
     step: f64,
     precision: f64,
@@ -554,6 +556,7 @@ impl<'a> NumberField<'a> {
                 value.to_f64()
             }),
             range: range.start().to_f64()..=range.end().to_f64(),
+            drag_range: None,
             name,
             step: 1.0,
             precision: 0.01,
@@ -585,6 +588,14 @@ impl<'a> NumberField<'a> {
     /// magnitude. The range must be above zero.
     pub(crate) fn logarithmic(mut self) -> Self {
         self.logarithmic = true;
+        self
+    }
+
+    /// Drag across `drag_range` rather than the whole range, for a field
+    /// that takes any number typed in but has no range worth dragging
+    /// across. Within the range.
+    pub(crate) fn drag_range(mut self, drag_range: RangeInclusive<f64>) -> Self {
+        self.drag_range = Some(drag_range);
         self
     }
 
@@ -720,7 +731,8 @@ impl<'a> NumberField<'a> {
                 let precise = ui
                     .data(|data| data.get_temp::<f64>(precise_id))
                     .unwrap_or(old);
-                let precise = dragged(precise, points, &self.range, self.logarithmic);
+                let span = self.drag_range.as_ref().unwrap_or(&self.range);
+                let precise = dragged(precise, points, span, self.logarithmic);
                 ui.data_mut(|data| data.insert_temp(precise_id, precise));
                 let new =
                     rounded(precise, self.precision).clamp(*self.range.start(), *self.range.end());

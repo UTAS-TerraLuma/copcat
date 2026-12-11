@@ -17,10 +17,11 @@ use crate::classification::ClassMask;
 use crate::cloud::{CloudInfo, CloudSlot, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
 use crate::dimensions::{self, DimensionSamples, ScalarDimension};
+use crate::filter::{self, FilterDimension, MAX_FILTERS, PointFilter};
 use crate::format::{file_name, format_count};
 use crate::grid::{self, GridStyle};
 use crate::heights::{HeightKind, HeightSettings, HeightSource, SourceSetting};
-use crate::loader::{Event, Loader, OpenedCloud};
+use crate::loader::{Decode, Event, Loader, OpenedCloud};
 use crate::lod::{self, LodSettings, Octree};
 use crate::renderer::{
     AdaptiveSize, DEFAULT_FILL, DEFAULT_MAX_POINT_PX, DEFAULT_MIN_POINT_PX, DimensionStyle,
@@ -114,6 +115,15 @@ pub struct StyleArgs {
     /// there are only a few different values).
     #[arg(long, value_name = "MIN,MAX", value_parser = parse_range, allow_hyphen_values = true)]
     pub dimension_range: Option<[f64; 2]>,
+    /// Draw only the points whose value of a dimension compares so with a
+    /// number, whatever --color is, such as `--filter "confidence > 0.5"`
+    /// or `--filter "classification != 7"`: a dimension (classification,
+    /// or any --dimension takes), a comparison (>, >=, <, <=, =, != or gt,
+    /// ge, lt, le, eq, ne) and a number. Repeat it, up to 4 times, to draw
+    /// only points that pass every one. A cloud without the dimension isn't
+    /// filtered by it.
+    #[arg(long, value_name = "EXPRESSION", allow_hyphen_values = true)]
+    pub filter: Vec<String>,
     /// With --color difference: how far apart on screen, in pixels, the two
     /// clouds' points may be and still count as both.
     #[arg(long, value_name = "PIXELS", default_value_t = 2.0)]
@@ -386,6 +396,8 @@ impl StyleArgs {
                     origin,
                 }
             }),
+            // Read from the files, once they're open: see `find_filters`.
+            filters: Vec::new(),
         }
     }
 
@@ -457,6 +469,9 @@ impl RenderArgs {
         if style.color == ColorArg::Classification && !style.hide_class.is_empty() {
             let classes: Vec<String> = style.hide_class.iter().map(u8::to_string).collect();
             parts.push(format!("--hide-class {}", classes.join(",")));
+        }
+        for filter in &style.filter {
+            parts.push(format!("--filter {}", quote(filter)));
         }
         if style.color == ColorArg::Dimension {
             if let Some(dimension) = &style.dimension {
@@ -548,6 +563,15 @@ impl RenderArgs {
             );
         }
         let style = &self.style;
+        if style.filter.len() > MAX_FILTERS {
+            return Err(format!(
+                "at most {MAX_FILTERS} --filter options apply at once, not {}",
+                style.filter.len()
+            ));
+        }
+        for text in &style.filter {
+            filter::split(text)?;
+        }
         if style.grid
             && !(style.grid_minor > 0.0 && style.grid_major > 0.0 && style.grid_strength >= 0.0)
         {
@@ -596,13 +620,13 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
         }
         None => None,
     };
+    let clouds: Vec<&mut CloudLoader> = std::iter::once(&mut a).chain(b.as_mut()).collect();
     let dimension = match args.style.color {
-        ColorArg::Dimension => {
-            let clouds: Vec<&mut CloudLoader> = std::iter::once(&mut a).chain(b.as_mut()).collect();
-            Some(decode_dimension(args.style.dimension.as_deref(), clouds)?)
-        }
+        ColorArg::Dimension => Some(find_dimension(args.style.dimension.as_deref(), &clouds)?),
         _ => None,
     };
+    let filters = find_filters(&args.style.filter, &clouds)?;
+    decode(dimension.as_ref(), &filters, clouds);
     a.show(height, &mut renderer)?;
     if let Some(b) = &mut b {
         // As the viewer does: B at A's height if it has it.
@@ -671,19 +695,22 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
     });
 
     let a_color = a.point_color(&args.style);
-    let style = args.style.point_style(
-        PerCloud {
-            a: a_color,
-            b: b.as_ref().map_or(a_color, |b| b.point_color(&args.style)),
-        },
-        PerCloud {
-            a: a.height,
-            b: b.as_ref().map_or(a.height, |b| b.height),
-        },
-        b.is_some(),
-        dimension,
-        a.info.origin,
-    );
+    let style = PointStyle {
+        filters,
+        ..args.style.point_style(
+            PerCloud {
+                a: a_color,
+                b: b.as_ref().map_or(a_color, |b| b.point_color(&args.style)),
+            },
+            PerCloud {
+                a: a.height,
+                b: b.as_ref().map_or(a.height, |b| b.height),
+            },
+            b.is_some(),
+            dimension,
+            a.info.origin,
+        )
+    };
     // Everything's loaded, so the loader threads can stop.
     drop((a, b));
     let mut viewport = renderer.create_viewport();
@@ -699,37 +726,79 @@ pub fn render(args: &RenderArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Finds the dimension `name` (intensity if `None`) in `clouds`, and asks
-/// those that have it to decode it, warning about those that don't (they're
-/// drawn grey). Errors if none has it.
-fn decode_dimension(
-    name: Option<&str>,
-    clouds: Vec<&mut CloudLoader>,
-) -> Result<ScalarDimension, String> {
+/// The dimensions any of `clouds` can be coloured by, the first's first.
+fn colourable(clouds: &[&mut CloudLoader]) -> Vec<ScalarDimension> {
     let mut available: Vec<ScalarDimension> = Vec::new();
     for dimension in clouds.iter().flat_map(|cloud| &cloud.info.dimensions) {
         if !available.contains(dimension) {
             available.push(dimension.clone());
         }
     }
-    let dimension = match name {
-        Some(name) => dimensions::find(name, &available)?,
+    available
+}
+
+/// Finds the dimension `name` (intensity if `None`) in `clouds`. Errors if
+/// none has it.
+fn find_dimension(
+    name: Option<&str>,
+    clouds: &[&mut CloudLoader],
+) -> Result<ScalarDimension, String> {
+    let available = colourable(clouds);
+    match name {
+        Some(name) => dimensions::find(name, &available),
         None => dimensions::effective(None, &available)
-            .ok_or("the file has no dimensions to colour by")?,
-    };
-    for cloud in clouds {
-        if cloud.info.dimensions.contains(&dimension) {
-            cloud.loader.decode_dimension(Some(dimension.clone()));
-            cloud.samples.sample(Some(&dimension));
-        } else {
-            eprintln!(
-                "copcat: {} has no {}, so it's drawn grey",
-                file_name(&cloud.info.source),
-                dimension.label()
-            );
-        }
+            .ok_or_else(|| "the file has no dimensions to colour by".to_owned()),
     }
-    Ok(dimension)
+}
+
+/// Reads each of `texts` (see [`filter::parse`]) as a filter of a dimension
+/// one of `clouds` has. Errors if none has it.
+fn find_filters(texts: &[String], clouds: &[&mut CloudLoader]) -> Result<Vec<PointFilter>, String> {
+    let available = filter::filterable(&colourable(clouds));
+    let filters = texts
+        .iter()
+        .map(|text| filter::parse(text, &available))
+        .collect::<Result<Vec<_>, _>>()?;
+    for filter in &filters {
+        eprintln!("Drawing only points where {filter}");
+    }
+    Ok(filters)
+}
+
+/// Asks each of `clouds` to decode `dimension` if it has it, and those of
+/// the dimensions `filters` test that it has, warning about what it doesn't
+/// have: it's drawn grey while colouring by `dimension`, and not filtered by
+/// the others.
+fn decode(
+    dimension: Option<&ScalarDimension>,
+    filters: &[PointFilter],
+    clouds: Vec<&mut CloudLoader>,
+) {
+    let filtered_by = filter::decoded_dimensions(filters);
+    for cloud in clouds {
+        let name = file_name(&cloud.info.source);
+        let has = dimension.filter(|dimension| cloud.info.dimensions.contains(dimension));
+        match (dimension, has) {
+            (_, Some(dimension)) => cloud.samples.sample(Some(dimension)),
+            (Some(dimension), None) => eprintln!(
+                "copcat: {name} has no {}, so it's drawn grey",
+                dimension.label()
+            ),
+            (None, None) => {}
+        }
+        let filterable = filter::filterable(&cloud.info.dimensions);
+        let (filters, missing): (Vec<FilterDimension>, Vec<FilterDimension>) = filtered_by
+            .iter()
+            .cloned()
+            .partition(|dimension| filterable.contains(dimension));
+        for dimension in missing {
+            eprintln!("copcat: {name} has no {dimension}, so it isn't filtered by it");
+        }
+        cloud.loader.decode(Decode {
+            dimension: has.cloned(),
+            filters,
+        });
+    }
 }
 
 /// One cloud for `render`: its loader, and the nodes it has put on the GPU,
@@ -836,10 +905,8 @@ impl CloudLoader {
                         Ok(node) => {
                             let colors = node.colors.as_deref();
                             self.rgb_is_16_bit |= colors.is_some_and(uses_16_bit_color);
-                            let id = NodeId::new(self.slot, key);
-                            let scalar = node.scalar.as_ref();
-                            renderer.insert_node(id, &node.points, colors, &node.classes, scalar);
-                            if let Some(scalar) = scalar {
+                            renderer.insert_node(NodeId::new(self.slot, key), &node);
+                            if let Some(scalar) = &node.scalar {
                                 self.samples.record(key, scalar);
                             }
                             self.octree.record_node_heights(key, &node.points);
@@ -954,6 +1021,10 @@ mod tests {
                 color: ColorArg::Difference,
                 dimension: Some("Confidence".to_owned()),
                 dimension_range: Some([-0.5, 1.0]),
+                filter: vec![
+                    "Point confidence >= -0.5".to_owned(),
+                    "class != 7".to_owned(),
+                ],
                 difference_tolerance: 3.5,
                 difference_depth: Some(0.25),
                 hide_class: vec![7, 18],
@@ -1015,6 +1086,7 @@ mod tests {
             (1.25, 1.5, 12.0)
         );
         assert_eq!(parsed.style.lod(), args.style.lod());
+        assert_eq!(parsed.style.filter, args.style.filter);
         assert_eq!(parsed.heights, args.heights);
         assert!(parsed.style.grid);
         assert_eq!(
@@ -1264,6 +1336,23 @@ mod tests {
         assert_eq!(style.point_color(true, false, false), PointColor::Missing);
         let rgb = parse(&["--color", "rgb", "--dimension", "intensity"]);
         assert_eq!(rgb.point_color(false, false, true), PointColor::Height);
+    }
+
+    #[test]
+    fn filters_should_be_checked_before_opening_the_file() {
+        let argv = ["copcat", "in.copc.laz", "-o", "out.png"];
+        let mut args = Cli::try_parse_from(argv).unwrap().render;
+        assert!(!args.command_line().contains("--filter"));
+        args.style.filter = vec!["confidence > -1".to_owned()];
+        assert_eq!(args.check(), Ok(()));
+        assert!(args.command_line().contains("--filter \"confidence > -1\""));
+        args.style.filter.push("confidence ~ 1".to_owned());
+        assert!(args.check().unwrap_err().contains("confidence ~ 1"));
+        args.style.filter = vec!["classification != 7".to_owned(); MAX_FILTERS + 1];
+        assert!(args.check().unwrap_err().contains("at most 4"));
+        // Repeated, and with a negative number.
+        let style = parse(&["--filter", "intensity >= 100", "--filter", "scan-angle<-5"]);
+        assert_eq!(style.filter, ["intensity >= 100", "scan-angle<-5"]);
     }
 
     #[test]

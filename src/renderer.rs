@@ -40,10 +40,11 @@ use crate::camera::{OrbitCamera, Projection};
 use crate::classification::{self, ClassMask};
 use crate::cloud::{CloudSlot, NodeId, PerCloud};
 use crate::difference::DifferenceStyle;
-use crate::dimensions::{NodeScalar, ScalarDimension};
+use crate::dimensions::ScalarDimension;
+use crate::filter::{FilterColumn, FilterDimension, MAX_FILTERS, PointFilter};
 use crate::grid::{self, GridStyle};
 use crate::heights::{HeightKind, PerHeight};
-use crate::loader::NodePoints;
+use crate::loader::NodeData;
 use crate::lod;
 use crate::subcloud::Footprint;
 
@@ -103,8 +104,13 @@ struct NodeUniforms {
     /// dimension coloured by; 0 otherwise.
     no_value: f32,
     /// The values of the dimension coloured by at the ends of the colour
-    /// ramp, less the node's [`NodeScalar::offset`].
+    /// ramp, less the node's [`crate::dimensions::NodeScalar::offset`].
     scalar_range: [f32; 2],
+    /// How many of `filters` apply to the node's points.
+    filter_count: u32,
+    /// Where WGSL puts `filters`: at a multiple of 16 bytes.
+    _padding: [u32; 3],
+    filters: [FilterUniform; MAX_FILTERS],
 }
 
 impl NodeUniforms {
@@ -115,6 +121,7 @@ impl NodeUniforms {
         finest: [f32; 8],
         color: PointColor,
         scalar: ScalarUniforms,
+        filters: FilterUniforms,
     ) -> Self {
         let [a, b, c, d, e, f, g, h] = finest;
         Self {
@@ -124,8 +131,82 @@ impl NodeUniforms {
             color_scale: color.scale(),
             no_value: if scalar.no_value { 1.0 } else { 0.0 },
             scalar_range: scalar.range,
+            filter_count: filters.count,
+            _padding: [0; 3],
+            filters: filters.filters,
         }
     }
+}
+
+/// One filter as the shader applies it to a node's points. Must match
+/// `Filter` in `points.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct FilterUniform {
+    /// Which of the node's filter columns it tests.
+    column: u32,
+    /// [`crate::filter::Comparison::code`].
+    comparison: u32,
+    /// [`PointFilter::value`] less the column's offset in the node.
+    value: f32,
+    _padding: f32,
+}
+
+/// The filters that apply to a node: see [`NodeUniforms`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FilterUniforms {
+    /// How many of `filters` are used, from the start. 0 draws the node with
+    /// the plain (unfiltered) pipelines.
+    count: u32,
+    filters: [FilterUniform; MAX_FILTERS],
+}
+
+impl FilterUniforms {
+    /// `filters` (the first [`MAX_FILTERS`]) as they apply to a node with
+    /// these filter `columns`. A filter of a dimension the node has no column
+    /// of doesn't apply: its cloud doesn't have it, or the node hasn't been
+    /// decoded with it yet.
+    fn of(columns: &[FilterColumnInfo], filters: &[PointFilter]) -> Self {
+        let mut uniforms = Self::default();
+        for filter in filters.iter().take(MAX_FILTERS) {
+            let Some(column) = columns
+                .iter()
+                .position(|column| column.dimension == filter.dimension)
+            else {
+                continue;
+            };
+            uniforms.filters[uniforms.count as usize] = FilterUniform {
+                column: column as u32,
+                comparison: filter.comparison.code(),
+                // In f64, then relative to the column's offset, which keeps
+                // an f32's precision for big values such as GPS times.
+                value: (filter.value - columns[column].offset) as f32,
+                _padding: 0.0,
+            };
+            uniforms.count += 1;
+        }
+        uniforms
+    }
+}
+
+/// What one of a node's filter columns holds: see [`FilterColumn`].
+#[derive(Clone, Debug, PartialEq)]
+struct FilterColumnInfo {
+    dimension: FilterDimension,
+    offset: f64,
+}
+
+/// Each point's values of the dimensions in `columns` (at most
+/// [`MAX_FILTERS`]), one `vec4` per point for the shader: column `i` in
+/// component `i`, 0 in components with no column.
+fn interleave_filter_values(columns: &[FilterColumn], count: usize) -> Vec<[f32; 4]> {
+    let mut values = vec![[0.0; 4]; count];
+    for (i, column) in columns.iter().take(MAX_FILTERS).enumerate() {
+        for (point, value) in values.iter_mut().zip(&column.values) {
+            point[i] = *value;
+        }
+    }
+    values
 }
 
 /// How a node shows the dimension coloured by: see [`NodeUniforms`].
@@ -522,6 +603,13 @@ pub struct PointStyle {
     /// The grid drawn behind the points in an orthographic view; None
     /// draws none. Nothing is drawn in perspective either way.
     pub grid: Option<GridStyle>,
+    /// Only points that pass all of these are drawn, however they're
+    /// coloured, in both clouds; the others leave no depth behind, like
+    /// hidden classes. Only the first [`MAX_FILTERS`] apply. A filter
+    /// applies to a node only once it's loaded with the values of its
+    /// dimension (see [`PointRenderer::has_node_with`]), so not at all in a
+    /// cloud without that dimension.
+    pub filters: Vec<PointFilter>,
 }
 
 /// Colouring by a dimension: which, and the values at the ends of the
@@ -545,15 +633,11 @@ pub struct PointRenderer {
     queue: wgpu::Queue,
     /// Shows render targets as egui textures. `None` without a window.
     egui_renderer: Option<Arc<RwLock<egui_wgpu::Renderer>>>,
-    height_pipeline: wgpu::RenderPipeline,
-    rgb_pipeline: wgpu::RenderPipeline,
-    class_pipeline: wgpu::RenderPipeline,
-    dimension_pipeline: wgpu::RenderPipeline,
-    /// The same, drawing points at a separate height buffer instead of Z.
-    height_lifted_pipeline: wgpu::RenderPipeline,
-    rgb_lifted_pipeline: wgpu::RenderPipeline,
-    class_lifted_pipeline: wgpu::RenderPipeline,
-    dimension_lifted_pipeline: wgpu::RenderPipeline,
+    /// Draws the points of nodes no filter applies to.
+    point_pipelines: PointPipelines,
+    /// Draws the points of nodes some filter applies to, dropping those
+    /// that fail.
+    filtered_point_pipelines: PointPipelines,
     line_pipeline: wgpu::RenderPipeline,
     edl_pipeline: wgpu::RenderPipeline,
     marker_pipeline: wgpu::RenderPipeline,
@@ -689,16 +773,28 @@ struct NodeBuffer {
     /// The values of the dimension being coloured by when the node was
     /// loaded, if any.
     scalar: Option<ScalarBuffer>,
+    /// The values of the dimensions being filtered by when the node was
+    /// loaded, if any.
+    filters: Option<FilterBuffer>,
     count: u32,
     /// [`measured_spacing`] of the node's points.
     measured_spacing: f32,
     last_drawn: u64,
 }
 
-/// A node's values of one dimension, on the GPU: see [`NodeScalar`].
+/// A node's values of one dimension, on the GPU: see [`crate::dimensions::NodeScalar`].
 struct ScalarBuffer {
     dimension: ScalarDimension,
     offset: f64,
+    values: wgpu::Buffer,
+}
+
+/// A node's values of the dimensions filtered by, on the GPU: see
+/// [`FilterColumn`].
+struct FilterBuffer {
+    /// What each component of `values` holds.
+    columns: Vec<FilterColumnInfo>,
+    /// [`interleave_filter_values`].
     values: wgpu::Buffer,
 }
 
@@ -709,6 +805,117 @@ impl NodeBuffer {
         self.scalar
             .as_ref()
             .filter(|scalar| scalar.dimension == *dimension)
+    }
+
+    /// What the node's filter columns hold: none if it was loaded without.
+    fn filter_columns(&self) -> &[FilterColumnInfo] {
+        self.filters
+            .as_ref()
+            .map_or(&[], |filters| &filters.columns)
+    }
+}
+
+/// The eight pipelines that draw points: one per colouring, each with the
+/// points at their Z or lifted to a separate height (see `points.wgsl`).
+struct PointPipelines {
+    height: wgpu::RenderPipeline,
+    rgb: wgpu::RenderPipeline,
+    class: wgpu::RenderPipeline,
+    dimension: wgpu::RenderPipeline,
+    /// The same, drawing points at a separate height buffer instead of Z.
+    height_lifted: wgpu::RenderPipeline,
+    rgb_lifted: wgpu::RenderPipeline,
+    class_lifted: wgpu::RenderPipeline,
+    dimension_lifted: wgpu::RenderPipeline,
+}
+
+/// Where each kind of value a point pipeline reads is bound: positions in
+/// slot 0, the colouring's values in 1, lifted heights in 2 and filter
+/// values in 3.
+struct PointBuffers<'a> {
+    position: wgpu::VertexBufferLayout<'a>,
+    color: wgpu::VertexBufferLayout<'a>,
+    class: wgpu::VertexBufferLayout<'a>,
+    scalar: wgpu::VertexBufferLayout<'a>,
+    height: wgpu::VertexBufferLayout<'a>,
+    filter: wgpu::VertexBufferLayout<'a>,
+}
+
+impl PointPipelines {
+    /// The plain pipelines, or with `filtered` the `_filtered` ones, which
+    /// also read filter values and drop the points that fail.
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        buffers: &PointBuffers<'_>,
+        filtered: bool,
+    ) -> Self {
+        let pipeline = |colouring: &str, values: Option<&wgpu::VertexBufferLayout>, lifted| {
+            let lifted_suffix = if lifted { "_lifted" } else { "" };
+            let filtered_suffix = if filtered { "_filtered" } else { "" };
+            let name = format!("{colouring}{lifted_suffix}{filtered_suffix}");
+            // A slot with no buffer leaves the others where the shader
+            // expects them.
+            let mut slots = vec![Some(buffers.position.clone()), values.cloned()];
+            if lifted {
+                slots.push(Some(buffers.height.clone()));
+            }
+            if filtered {
+                slots.resize(3, None);
+                slots.push(Some(buffers.filter.clone()));
+            }
+            while matches!(slots.last(), Some(None)) {
+                slots.pop();
+            }
+            create_pipeline(
+                device,
+                PipelineConfig {
+                    label: &format!("{name}_pipeline"),
+                    layout,
+                    shader,
+                    vertex_entry: &format!("vs_{name}"),
+                    vertex_buffers: &slots,
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    depth: Some(DepthTest {
+                        write: true,
+                        compare: wgpu::CompareFunction::Less,
+                    }),
+                    blend: None,
+                },
+            )
+        };
+        Self {
+            height: pipeline("height", None, false),
+            rgb: pipeline("rgb", Some(&buffers.color), false),
+            class: pipeline("class", Some(&buffers.class), false),
+            dimension: pipeline("dimension", Some(&buffers.scalar), false),
+            height_lifted: pipeline("height", None, true),
+            rgb_lifted: pipeline("rgb", Some(&buffers.color), true),
+            class_lifted: pipeline("class", Some(&buffers.class), true),
+            dimension_lifted: pipeline("dimension", Some(&buffers.scalar), true),
+        }
+    }
+
+    /// The pipeline for points coloured `color`, `lifted` or not. Colouring
+    /// by a dimension needs the node's values of it (`has_scalar`); without
+    /// them the height pipeline draws it grey (its uniforms say so; see
+    /// [`ScalarUniforms`]).
+    fn pick(&self, color: PointColor, lifted: bool, has_scalar: bool) -> &wgpu::RenderPipeline {
+        match (color, lifted) {
+            (PointColor::Dimension, false) if has_scalar => &self.dimension,
+            (PointColor::Dimension, true) if has_scalar => &self.dimension_lifted,
+            (PointColor::Height | PointColor::Dimension | PointColor::Missing, false) => {
+                &self.height
+            }
+            (PointColor::Height | PointColor::Dimension | PointColor::Missing, true) => {
+                &self.height_lifted
+            }
+            (PointColor::Rgb { .. }, false) => &self.rgb,
+            (PointColor::Rgb { .. }, true) => &self.rgb_lifted,
+            (PointColor::Classification, false) => &self.class,
+            (PointColor::Classification, true) => &self.class_lifted,
+        }
     }
 }
 
@@ -811,113 +1018,29 @@ impl PointRenderer {
         // One position (and colour) per *instance*: every point reuses the
         // same 6 quad vertices, so the GPU steps these buffers per point.
         let position_attributes = wgpu::vertex_attr_array![0 => Float32x3];
-        let position_buffer = wgpu::VertexBufferLayout {
-            array_stride: size_of::<[f32; 3]>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &position_attributes,
-        };
         let color_attributes = wgpu::vertex_attr_array![1 => Unorm16x4];
-        let color_buffer = wgpu::VertexBufferLayout {
-            array_stride: size_of::<[u16; 4]>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &color_attributes,
-        };
         let class_attributes = wgpu::vertex_attr_array![1 => Uint32];
-        let class_buffer = wgpu::VertexBufferLayout {
-            array_stride: size_of::<u32>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &class_attributes,
-        };
         let scalar_attributes = wgpu::vertex_attr_array![1 => Float32];
-        let scalar_buffer = wgpu::VertexBufferLayout {
-            array_stride: size_of::<f32>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &scalar_attributes,
-        };
         let height_attributes = wgpu::vertex_attr_array![2 => Float32];
-        let height_buffer = wgpu::VertexBufferLayout {
-            array_stride: size_of::<f32>() as u64,
+        let filter_attributes = wgpu::vertex_attr_array![3 => Float32x4];
+        let per_point = |array_stride: usize, attributes| wgpu::VertexBufferLayout {
+            array_stride: array_stride as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &height_attributes,
+            attributes,
         };
-        let point_depth = Some(DepthTest {
-            write: true,
-            compare: wgpu::CompareFunction::Less,
-        });
-
+        let point_buffers = PointBuffers {
+            position: per_point(size_of::<[f32; 3]>(), &position_attributes),
+            color: per_point(size_of::<[u16; 4]>(), &color_attributes),
+            class: per_point(size_of::<u32>(), &class_attributes),
+            scalar: per_point(size_of::<f32>(), &scalar_attributes),
+            height: per_point(size_of::<f32>(), &height_attributes),
+            filter: per_point(size_of::<[f32; 4]>(), &filter_attributes),
+        };
         let points_shader = device.create_shader_module(wgpu::include_wgsl!("points.wgsl"));
-        let point_pipeline = |label, vertex_entry, vertex_buffers: &[_]| {
-            create_pipeline(
-                device,
-                PipelineConfig {
-                    label,
-                    layout: &layout,
-                    shader: &points_shader,
-                    vertex_entry,
-                    vertex_buffers,
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    depth: point_depth,
-                    blend: None,
-                },
-            )
-        };
-        let height_pipeline = point_pipeline(
-            "height_pipeline",
-            "vs_height",
-            &[Some(position_buffer.clone())],
-        );
-        let rgb_pipeline = point_pipeline(
-            "rgb_pipeline",
-            "vs_rgb",
-            &[Some(position_buffer.clone()), Some(color_buffer.clone())],
-        );
-        let class_pipeline = point_pipeline(
-            "class_pipeline",
-            "vs_class",
-            &[Some(position_buffer.clone()), Some(class_buffer.clone())],
-        );
-        let dimension_pipeline = point_pipeline(
-            "dimension_pipeline",
-            "vs_dimension",
-            &[Some(position_buffer.clone()), Some(scalar_buffer.clone())],
-        );
-        // A slot with no buffer leaves the lifted height in slot 2 either way.
-        let height_lifted_pipeline = point_pipeline(
-            "height_lifted_pipeline",
-            "vs_height_lifted",
-            &[
-                Some(position_buffer.clone()),
-                None,
-                Some(height_buffer.clone()),
-            ],
-        );
-        let rgb_lifted_pipeline = point_pipeline(
-            "rgb_lifted_pipeline",
-            "vs_rgb_lifted",
-            &[
-                Some(position_buffer.clone()),
-                Some(color_buffer),
-                Some(height_buffer.clone()),
-            ],
-        );
-        let class_lifted_pipeline = point_pipeline(
-            "class_lifted_pipeline",
-            "vs_class_lifted",
-            &[
-                Some(position_buffer.clone()),
-                Some(class_buffer),
-                Some(height_buffer.clone()),
-            ],
-        );
-        let dimension_lifted_pipeline = point_pipeline(
-            "dimension_lifted_pipeline",
-            "vs_dimension_lifted",
-            &[
-                Some(position_buffer),
-                Some(scalar_buffer),
-                Some(height_buffer),
-            ],
-        );
+        let point_pipelines =
+            PointPipelines::new(device, &layout, &points_shader, &point_buffers, false);
+        let filtered_point_pipelines =
+            PointPipelines::new(device, &layout, &points_shader, &point_buffers, true);
 
         let line_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
         let line_pipeline = create_pipeline(
@@ -1129,14 +1252,8 @@ impl PointRenderer {
             device: device.clone(),
             queue,
             egui_renderer,
-            height_pipeline,
-            rgb_pipeline,
-            class_pipeline,
-            dimension_pipeline,
-            height_lifted_pipeline,
-            rgb_lifted_pipeline,
-            class_lifted_pipeline,
-            dimension_lifted_pipeline,
+            point_pipelines,
+            filtered_point_pipelines,
             line_pipeline,
             edl_pipeline,
             marker_pipeline,
@@ -1249,14 +1366,27 @@ impl PointRenderer {
     }
 
     /// Whether node `id` is loaded with what's needed to draw it: the values
-    /// of `dimension`, if it's being coloured by one.
-    pub fn has_node_with(&self, id: &NodeId, dimension: Option<&ScalarDimension>) -> bool {
-        self.nodes.get(id).is_some_and(|node| match dimension {
-            None => true,
-            Some(dimension) => node
-                .scalar
-                .as_ref()
-                .is_some_and(|scalar| scalar.dimension == *dimension),
+    /// of `dimension`, if it's being coloured by one, and of each of
+    /// `filters`, the dimensions its cloud is filtered by. Until it is, it's
+    /// drawn grey (colouring by a dimension) or with only the filters it has
+    /// the values of.
+    pub fn has_node_with(
+        &self,
+        id: &NodeId,
+        dimension: Option<&ScalarDimension>,
+        filters: &[FilterDimension],
+    ) -> bool {
+        self.nodes.get(id).is_some_and(|node| {
+            let coloured = dimension.is_none_or(|dimension| {
+                node.scalar
+                    .as_ref()
+                    .is_some_and(|scalar| scalar.dimension == *dimension)
+            });
+            let columns = node.filter_columns();
+            let filtered = filters
+                .iter()
+                .all(|wanted| columns.iter().any(|column| column.dimension == *wanted));
+            coloured && filtered
         })
     }
 
@@ -1268,16 +1398,9 @@ impl PointRenderer {
         self.resident_points
     }
 
-    /// Uploads a node, replacing any previous copy. `colors` and `scalar`,
-    /// if given, and `classes` have one entry per position.
-    pub fn insert_node(
-        &mut self,
-        id: NodeId,
-        points: &NodePoints,
-        colors: Option<&[[u16; 4]]>,
-        classes: &[u32],
-        scalar: Option<&NodeScalar>,
-    ) {
+    /// Uploads a node the loader decoded, replacing any previous copy.
+    pub fn insert_node(&mut self, id: NodeId, data: &NodeData) {
+        let points = &data.points;
         let positions = &points.positions;
         let device = &self.device;
         let upload = |label, contents: &[u8]| {
@@ -1287,20 +1410,39 @@ impl PointRenderer {
                 usage: wgpu::BufferUsages::VERTEX,
             })
         };
+        let filters = (!data.filters.is_empty()).then(|| {
+            let values = interleave_filter_values(&data.filters, positions.len());
+            FilterBuffer {
+                columns: data
+                    .filters
+                    .iter()
+                    .take(MAX_FILTERS)
+                    .map(|column| FilterColumnInfo {
+                        dimension: column.dimension.clone(),
+                        offset: column.offset,
+                    })
+                    .collect(),
+                values: upload("node_filter_values", bytemuck::cast_slice(&values)),
+            }
+        });
         let node = NodeBuffer {
             positions: upload("node_positions", bytemuck::cast_slice(positions)),
-            colors: colors.map(|colors| upload("node_colors", bytemuck::cast_slice(colors))),
-            classes: upload("node_classes", bytemuck::cast_slice(classes)),
+            colors: data
+                .colors
+                .as_ref()
+                .map(|colors| upload("node_colors", bytemuck::cast_slice(colors))),
+            classes: upload("node_classes", bytemuck::cast_slice(&data.classes)),
             heights: points.extra_heights.map(|_, heights| {
                 heights
                     .as_ref()
                     .map(|heights| upload("node_heights", bytemuck::cast_slice(heights)))
             }),
-            scalar: scalar.map(|scalar| ScalarBuffer {
+            scalar: data.scalar.as_ref().map(|scalar| ScalarBuffer {
                 dimension: scalar.dimension.clone(),
                 offset: scalar.offset,
                 values: upload("node_scalar", bytemuck::cast_slice(&scalar.values)),
             }),
+            filters,
             count: positions.len() as u32,
             measured_spacing: measured_spacing(positions),
             // Count as just drawn, so a node isn't evicted before its first frame.
@@ -1522,12 +1664,17 @@ impl PointRenderer {
             .filter(|id| self.nodes.get(id).is_some_and(|node| node.count > 0))
             .copied()
             .collect();
-        self.write_node_uniforms(viewport, &drawable, style);
+        let filtered = self.write_node_uniforms(viewport, &drawable, style);
         // Each node's uniforms are at its place in `drawable`.
         let draws: Vec<NodeDraw> = drawable
             .iter()
+            .zip(filtered)
             .enumerate()
-            .map(|(uniforms, &id)| NodeDraw { id, uniforms })
+            .map(|(uniforms, (&id, filtered))| NodeDraw {
+                id,
+                uniforms,
+                filtered,
+            })
             .collect();
 
         let mut encoder = self
@@ -1954,24 +2101,17 @@ impl PointRenderer {
                 PointColor::Dimension => node.scalar_of(dimension),
                 _ => None,
             };
-            let pipeline = match (color, lifted.is_some()) {
-                (PointColor::Dimension, false) if scalar.is_some() => &self.dimension_pipeline,
-                (PointColor::Dimension, true) if scalar.is_some() => {
-                    &self.dimension_lifted_pipeline
-                }
-                (PointColor::Height | PointColor::Dimension | PointColor::Missing, false) => {
-                    &self.height_pipeline
-                }
-                (PointColor::Height | PointColor::Dimension | PointColor::Missing, true) => {
-                    &self.height_lifted_pipeline
-                }
-                (PointColor::Rgb { .. }, false) => &self.rgb_pipeline,
-                (PointColor::Rgb { .. }, true) => &self.rgb_lifted_pipeline,
-                (PointColor::Classification, false) => &self.class_pipeline,
-                (PointColor::Classification, true) => &self.class_lifted_pipeline,
+            // Only nodes some filter applies to pay for testing them.
+            let filter_values = node.filters.as_ref().filter(|_| draw.filtered);
+            let pipelines = match filter_values {
+                Some(_) => &self.filtered_point_pipelines,
+                None => &self.point_pipelines,
             };
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(pipelines.pick(color, lifted.is_some(), scalar.is_some()));
             pass.set_vertex_buffer(0, node.positions.slice(..));
+            if let Some(filters) = filter_values {
+                pass.set_vertex_buffer(3, filters.values.slice(..));
+            }
             match color {
                 PointColor::Height | PointColor::Missing => {}
                 PointColor::Rgb { .. } => {
@@ -1997,13 +2137,14 @@ impl PointRenderer {
     }
 
     /// Writes each node's [`NodeUniforms`] in the order they're drawn,
-    /// growing the viewport's buffer if needed.
+    /// growing the viewport's buffer if needed. Returns whether any filter
+    /// applies to each node.
     fn write_node_uniforms(
         &self,
         viewport: &mut Viewport,
         drawable: &[NodeId],
         style: &PointStyle,
-    ) {
+    ) -> Vec<bool> {
         if drawable.len() > viewport.nodes.capacity {
             viewport.nodes = self.create_node_uniforms(drawable.len().next_power_of_two());
         }
@@ -2024,25 +2165,31 @@ impl PointRenderer {
         };
         let stride = self.node_stride as usize;
         let mut bytes = vec![0; drawable.len() * stride];
+        let mut filtered = Vec::with_capacity(drawable.len());
         for ((id, node), slot) in drawable
             .iter()
             .zip(&drawn)
             .zip(bytes.chunks_exact_mut(stride))
         {
             let color = style.color[id.cloud];
+            let buffer = &self.nodes[id];
+            let filters = FilterUniforms::of(buffer.filter_columns(), &style.filters);
+            filtered.push(filters.count > 0);
             let uniforms = NodeUniforms::new(
                 &self.octree_shapes[id.cloud],
                 &node.key,
                 node.spacing,
                 finest[id.cloud][&node.key],
                 color,
-                ScalarUniforms::of(&self.nodes[id], color, style.dimension.as_ref()),
+                ScalarUniforms::of(buffer, color, style.dimension.as_ref()),
+                filters,
             );
             slot[..size_of::<NodeUniforms>()].copy_from_slice(bytemuck::bytes_of(&uniforms));
         }
         if !bytes.is_empty() {
             self.queue.write_buffer(&viewport.nodes.buffer, 0, &bytes);
         }
+        filtered
     }
 
     fn write_uniforms(
@@ -2258,8 +2405,8 @@ impl PointRenderer {
 }
 
 /// Tells one set of probes, drawn nodes (of either cloud), heights they're
-/// drawn at and classes hidden from another, so the same question isn't
-/// asked of the GPU every frame of a still view.
+/// drawn at, classes hidden and filters from another, so the same question
+/// isn't asked of the GPU every frame of a still view.
 fn probes_signature(probes: &[DepthProbe], drawable: &[NodeId], style: &PointStyle) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for probe in probes {
@@ -2267,6 +2414,9 @@ fn probes_signature(probes: &[DepthProbe], drawable: &[NodeId], style: &PointSty
     }
     drawable.hash(&mut hasher);
     (style.height.a, style.height.b, style.classes).hash(&mut hasher);
+    for filter in &style.filters {
+        (&filter.dimension, filter.comparison, filter.value.to_bits()).hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -2277,6 +2427,9 @@ struct NodeDraw {
     /// Where its [`NodeUniforms`] are in the viewport's buffer, counted in
     /// nodes.
     uniforms: usize,
+    /// Whether any filter applies to it, so it's drawn with the filtered
+    /// pipelines.
+    filtered: bool,
 }
 
 /// What a point pass draws into.
@@ -2415,10 +2568,10 @@ struct DepthTest {
 
 /// The parts that differ between pipelines.
 struct PipelineConfig<'a> {
-    label: &'static str,
+    label: &'a str,
     layout: &'a wgpu::PipelineLayout,
     shader: &'a wgpu::ShaderModule,
-    vertex_entry: &'static str,
+    vertex_entry: &'a str,
     vertex_buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
     topology: wgpu::PrimitiveTopology,
     /// `None` for passes without a depth attachment.
@@ -2466,6 +2619,7 @@ fn create_pipeline(device: &wgpu::Device, config: PipelineConfig<'_>) -> wgpu::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::Comparison;
 
     #[test]
     fn box_lines_should_draw_twelve_axis_aligned_edges() {
@@ -2539,7 +2693,18 @@ mod tests {
             no_value: true,
             range: [-2.0, 3.0],
         };
-        let uniforms = NodeUniforms::new(&shape, &VoxelKey::ROOT, 8.0, finest, color, scalar);
+        let columns = [FilterColumnInfo {
+            dimension: FilterDimension::Classification,
+            offset: 0.0,
+        }];
+        let not_ground = PointFilter {
+            dimension: FilterDimension::Classification,
+            comparison: Comparison::NotEqual,
+            value: 2.0,
+        };
+        let filters = FilterUniforms::of(&columns, &[not_ground]);
+        let uniforms =
+            NodeUniforms::new(&shape, &VoxelKey::ROOT, 8.0, finest, color, scalar, filters);
         assert_eq!(
             uniforms.finest,
             [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
@@ -2549,11 +2714,107 @@ mod tests {
             (uniforms.no_value, uniforms.scalar_range),
             (1.0, [-2.0, 3.0])
         );
+        assert_eq!(uniforms.filter_count, 1);
+        assert_eq!(
+            uniforms.filters[0],
+            FilterUniform {
+                column: 0,
+                comparison: 5,
+                value: 2.0,
+                _padding: 0.0
+            }
+        );
         // `Node` in points.wgsl: two vec4s' worth, two more of octants,
         // then the colour scale, the no-value flag and the scalar range (at
-        // an 8-byte boundary, as WGSL puts a vec2) in a whole vec4.
-        assert_eq!(size_of::<NodeUniforms>(), 64);
+        // an 8-byte boundary, as WGSL puts a vec2) in a whole vec4; then the
+        // filter count, and the filters at the next multiple of 16 bytes,
+        // where WGSL puts an array of structs of 16 bytes, each 16 bytes.
         assert_eq!(std::mem::offset_of!(NodeUniforms, scalar_range), 56);
+        assert_eq!(std::mem::offset_of!(NodeUniforms, filter_count), 64);
+        assert_eq!(std::mem::offset_of!(NodeUniforms, filters), 80);
+        assert_eq!(size_of::<FilterUniform>(), 16);
+        assert_eq!(std::mem::offset_of!(FilterUniform, value), 8);
+        assert_eq!(size_of::<NodeUniforms>(), 80 + 16 * MAX_FILTERS);
+    }
+
+    fn confidence() -> FilterDimension {
+        FilterDimension::Scalar(ScalarDimension::Extra("Confidence".to_owned()))
+    }
+
+    #[test]
+    fn filter_uniforms_should_find_each_filters_column_and_skip_those_without_one() {
+        let gps = FilterDimension::Scalar(ScalarDimension::Standard(
+            crate::dimensions::StandardDimension::GpsTime,
+        ));
+        // The node has GPS times (from 1.4 × 10⁹ s) and confidences.
+        let columns = [
+            FilterColumnInfo {
+                dimension: gps.clone(),
+                offset: 1_400_000_000.0,
+            },
+            FilterColumnInfo {
+                dimension: confidence(),
+                offset: 0.0,
+            },
+        ];
+        let filter = |dimension: FilterDimension, comparison, value| PointFilter {
+            dimension,
+            comparison,
+            value,
+        };
+        let filters = [
+            filter(confidence(), Comparison::Greater, 0.5),
+            // Not decoded into this node, or its cloud doesn't have it.
+            filter(FilterDimension::Classification, Comparison::Equal, 2.0),
+            filter(gps, Comparison::LessOrEqual, 1_400_000_000.125),
+        ];
+        let uniforms = FilterUniforms::of(&columns, &filters);
+        assert_eq!(uniforms.count, 2);
+        let [first, second, ..] = uniforms.filters;
+        assert_eq!((first.column, first.comparison, first.value), (1, 0, 0.5));
+        // Less the column's offset, so the eighth of a second survives.
+        assert_eq!(
+            (second.column, second.comparison, second.value),
+            (0, 3, 0.125)
+        );
+        // No columns: nothing applies, so the node is drawn unfiltered.
+        assert_eq!(FilterUniforms::of(&[], &filters).count, 0);
+        assert_eq!(FilterUniforms::of(&columns, &[]).count, 0);
+    }
+
+    #[test]
+    fn filter_uniforms_should_apply_at_most_four_filters() {
+        let columns = [FilterColumnInfo {
+            dimension: confidence(),
+            offset: 0.0,
+        }];
+        let filters: Vec<PointFilter> = (0..6)
+            .map(|i| PointFilter {
+                dimension: confidence(),
+                comparison: Comparison::Greater,
+                value: f64::from(i),
+            })
+            .collect();
+        let uniforms = FilterUniforms::of(&columns, &filters);
+        assert_eq!(uniforms.count as usize, MAX_FILTERS);
+        assert_eq!(uniforms.filters[3].value, 3.0);
+    }
+
+    #[test]
+    fn interleave_filter_values_should_put_each_column_in_its_component() {
+        let column = |dimension, values: &[f32]| FilterColumn {
+            dimension,
+            offset: 0.0,
+            values: values.to_vec(),
+        };
+        let columns = [
+            column(confidence(), &[0.5, 0.25]),
+            column(FilterDimension::Classification, &[2.0, 6.0]),
+        ];
+        assert_eq!(
+            interleave_filter_values(&columns, 2),
+            [[0.5, 2.0, 0.0, 0.0], [0.25, 6.0, 0.0, 0.0]]
+        );
     }
 
     #[test]

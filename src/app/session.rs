@@ -8,8 +8,9 @@ use copc_streaming::VoxelKey;
 
 use crate::cloud::{CloudInfo, CloudSlot, NodeId};
 use crate::dimensions::{DimensionSamples, ScalarDimension};
+use crate::filter::{self, FilterDimension};
 use crate::heights::{HeightKind, HeightSource};
-use crate::loader::{Event, Loader, OpenedCloud};
+use crate::loader::{Decode, Event, Loader, OpenedCloud};
 use crate::lod::{self, LodSettings, Octree, Selection};
 use crate::renderer::{self, LineVertex, PointColor, PointRenderer, uses_16_bit_color};
 use crate::subcloud_map;
@@ -62,6 +63,9 @@ pub(crate) struct Session {
     pub(crate) dimension: Option<ScalarDimension>,
     /// Its values in the nodes loaded so far, to choose its range from.
     pub(crate) dimension_samples: DimensionSamples,
+    /// The dimensions decoded into each node to filter by: those of the
+    /// filters this cloud has. Nodes loaded without them are loaded again.
+    pub(crate) filter_dimensions: Vec<FilterDimension>,
 }
 
 impl Session {
@@ -85,6 +89,7 @@ impl Session {
             classes_seen: [false; 256],
             dimension: None,
             dimension_samples: DimensionSamples::default(),
+            filter_dimensions: Vec::new(),
         };
         session.show_height(shown);
         session.frame_on_root = !session.shown_is_z();
@@ -113,17 +118,34 @@ impl Session {
         }
     }
 
-    /// Decodes `dimension` into each node from now on (or none), loading
-    /// the nodes again that were loaded without it.
-    pub(crate) fn decode_dimension(&mut self, dimension: Option<&ScalarDimension>) {
-        if self.dimension.as_ref() == dimension {
+    /// Decodes `dimension` (or none) to colour by and `filters` to filter
+    /// by into each node from now on, loading the nodes again that were
+    /// loaded without them. Nothing is loaded again if they're what's
+    /// decoded already, so changing only a filter's comparison or value
+    /// costs nothing.
+    pub(crate) fn decode(
+        &mut self,
+        dimension: Option<&ScalarDimension>,
+        filters: &[FilterDimension],
+    ) {
+        if self.dimension.as_ref() == dimension && self.filter_dimensions == filters {
             return;
         }
         self.dimension = dimension.cloned();
-        self.loader.decode_dimension(self.dimension.clone());
+        self.filter_dimensions = filters.to_vec();
+        self.loader.decode(Decode {
+            dimension: self.dimension.clone(),
+            filters: self.filter_dimensions.clone(),
+        });
         self.dimension_samples.sample(dimension);
         // So the next update sends a fresh list, with the nodes to load again.
         self.requested.clear();
+    }
+
+    /// The dimensions this cloud can be filtered by: classification, then
+    /// those it can be coloured by.
+    pub(crate) fn filterable(&self) -> Vec<FilterDimension> {
+        filter::filterable(&self.info.dimensions)
     }
 
     /// The renderer's name for this cloud's node `key`.
@@ -131,10 +153,14 @@ impl Session {
         NodeId::new(self.slot, key)
     }
 
-    /// Whether node `key` is on the GPU, with the values of the dimension
+    /// Whether node `key` is on the GPU, with the values of the dimensions
     /// being decoded, if any.
     pub(crate) fn is_loaded(&self, renderer: &PointRenderer, key: &VoxelKey) -> bool {
-        renderer.has_node_with(&self.id(*key), self.dimension.as_ref())
+        renderer.has_node_with(
+            &self.id(*key),
+            self.dimension.as_ref(),
+            &self.filter_dimensions,
+        )
     }
 
     /// The renderer's names for `keys`, nodes of this cloud.
@@ -154,10 +180,8 @@ impl Session {
                         Ok(node) => {
                             let colors = node.colors.as_deref();
                             self.rgb_is_16_bit |= colors.is_some_and(uses_16_bit_color);
-                            let id = self.id(key);
-                            let scalar = node.scalar.as_ref();
-                            renderer.insert_node(id, &node.points, colors, &node.classes, scalar);
-                            if let Some(scalar) = scalar {
+                            renderer.insert_node(self.id(key), &node);
+                            if let Some(scalar) = &node.scalar {
                                 self.dimension_samples.record(key, scalar);
                             }
                             for &class in &node.classes {

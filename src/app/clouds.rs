@@ -10,6 +10,7 @@ use glam::Vec3;
 
 use crate::cloud::{CloudSlot, NodeId, PerCloud};
 use crate::dimensions::{self, ScalarDimension, ValueRange};
+use crate::filter::{self, FilterDimension, PointFilter};
 use crate::heights::HeightKind;
 use crate::lod::{self, LodSettings, Selection};
 use crate::renderer::{LineVertex, PointColor, PointRenderer};
@@ -137,6 +138,14 @@ impl<'a> Clouds<'a> {
         dimensions
     }
 
+    /// The dimensions any open cloud can be filtered by: classification,
+    /// then A's dimensions, then those only B has. A filter of one a cloud
+    /// doesn't have (see [`Session::filterable`]) leaves its points as they
+    /// are.
+    pub(crate) fn filterable(&self) -> Vec<FilterDimension> {
+        filter::filterable(&self.dimensions())
+    }
+
     /// The dimension to colour by, if `settings` say to colour by one: the
     /// one chosen, if a cloud has it, else intensity (see
     /// [`dimensions::effective`]).
@@ -222,11 +231,20 @@ impl CloudsMut<'_> {
     }
 
     /// Decodes `dimension` into the nodes of each cloud that has it, and
-    /// nothing into the others' (they're drawn grey while colouring by it).
-    pub(crate) fn decode_dimension(&mut self, dimension: Option<&ScalarDimension>) {
+    /// nothing into the others' (they're drawn grey while colouring by it),
+    /// and into each cloud's nodes the dimensions `filters` test that it has
+    /// (filters of the others don't apply to it).
+    pub(crate) fn decode(&mut self, dimension: Option<&ScalarDimension>, filters: &[PointFilter]) {
+        let wanted = filter::decoded_dimensions(filters);
         for session in std::iter::once(&mut *self.a).chain(self.b.as_deref_mut()) {
             let has = dimension.filter(|dimension| session.info.dimensions.contains(dimension));
-            session.decode_dimension(has);
+            let filterable = session.filterable();
+            let filters: Vec<FilterDimension> = wanted
+                .iter()
+                .filter(|dimension| filterable.contains(dimension))
+                .cloned()
+                .collect();
+            session.decode(has, &filters);
         }
     }
 

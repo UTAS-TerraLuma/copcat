@@ -754,6 +754,28 @@ mod tests {
     }
 
     #[test]
+    fn current_defaults_should_leave_out_filters() {
+        // Filters test a file's own dimensions, so they last only for the
+        // session.
+        let view = ViewSettings {
+            filters: vec![crate::filter::PointFilter {
+                dimension: crate::filter::FilterDimension::Classification,
+                comparison: crate::filter::Comparison::NotEqual,
+                value: 7.0,
+            }],
+            ..ViewSettings::default()
+        };
+        let config = current_defaults(&view, Projection::Perspective);
+        let json = config.to_json().to_string();
+        assert!(!json.contains("ilter"), "{json}");
+        let (read, warnings) = Config::parse(&json, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut settings = Settings::default();
+        apply_settings(&read, &mut settings, &mut OrbitCamera::default());
+        assert!(settings.view.filters.is_empty());
+    }
+
+    #[test]
     fn grid_settings_should_apply_only_what_the_file_sets() {
         let (config, warnings) = Config::parse(
             r#"{"display": {"grid": {"enabled": false, "major": 50}}}"#,

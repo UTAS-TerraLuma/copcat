@@ -7,6 +7,7 @@
 
 use crate::classification::ClassMask;
 use crate::dimensions::ScalarDimension;
+use crate::filter::PointFilter;
 use crate::grid;
 pub(crate) use crate::lod::LodSettings;
 use crate::renderer::AdaptiveSize;
@@ -47,6 +48,10 @@ pub(crate) struct ViewSettings {
     /// hand; `None` to choose them from the values loaded. Reset when
     /// another dimension is chosen. For this session only.
     pub(crate) dimension_range: Option<[f64; 2]>,
+    /// Only points that pass all of these are drawn, whatever the colour
+    /// mode, in every view (see [`crate::renderer::PointStyle::filters`]).
+    /// At most [`crate::filter::MAX_FILTERS`]. For this session only.
+    pub(crate) filters: Vec<PointFilter>,
     /// How the Difference colouring matches the clouds' points.
     pub(crate) difference: DifferenceSettings,
     pub(crate) edl_enabled: bool,
@@ -66,6 +71,7 @@ impl Default for ViewSettings {
             shown_classes: ClassMask::ALL,
             dimension: None,
             dimension_range: None,
+            filters: Vec::new(),
             difference: DifferenceSettings::default(),
             edl_enabled: true,
             edl: EdlSettings::default(),

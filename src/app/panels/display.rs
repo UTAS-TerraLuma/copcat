@@ -16,6 +16,7 @@ use crate::app::commands::{Command, SettingsCommand};
 use crate::app::settings::{ColorMode, PointSizeMode, ViewSettings};
 use crate::cloud::PerCloud;
 use crate::dimensions::{ScalarDimension, ValueRange};
+use crate::filter::{Comparison, FilterDimension, MAX_FILTERS, PointFilter};
 
 /// What the Rendering controls need to know about the open clouds, if one
 /// is open.
@@ -37,6 +38,12 @@ pub(crate) struct CloudFacts {
     pub(crate) dimensions: Vec<ScalarDimension>,
     /// The dimension being coloured by, while colouring by one.
     pub(crate) dimension: Option<DimensionFacts>,
+    /// The dimensions either cloud can be filtered by, for the Filters'
+    /// drop-downs.
+    pub(crate) filterable: Vec<FilterDimension>,
+    /// Each shown cloud, named as "B (file name)", and what it can be
+    /// filtered by: a filter of a dimension one lacks doesn't apply to it.
+    pub(crate) shown_filterable: Vec<(String, Vec<FilterDimension>)>,
 }
 
 /// What Colour by dimension shows about the dimension coloured by.
@@ -80,6 +87,18 @@ impl CloudFacts {
                         )
                     }),
             }),
+            filterable: clouds.filterable(),
+            shown_filterable: clouds
+                .shown()
+                .map(|session| {
+                    let name = format!(
+                        "{} ({})",
+                        session.slot.label(),
+                        file_name(&session.info.source)
+                    );
+                    (name, session.filterable())
+                })
+                .collect(),
         };
         for session in clouds.all() {
             facts.has_rgb |= session.info.has_rgb;
@@ -201,6 +220,200 @@ pub(crate) fn rendering_ui(
         );
     }
     level_of_detail_ui(ui, &mut settings.lod);
+}
+
+/// What the Filters do, for their section header's tooltip.
+pub(crate) const FILTERS_HINT: &str = "Draw only the points that pass every filter, whatever they're \
+    coloured by. Points that fail one aren't drawn at all, in any view or saved image. A filter \
+    of a dimension a cloud doesn't have leaves that cloud's points as they are.";
+
+/// The Filters section, for the open cloud: a row per filter with the
+/// dimension it tests, how it compares and the number, a button to remove
+/// it, and one to add another, up to [`MAX_FILTERS`]. Filters are of a
+/// file's own dimensions, so there's no such section in the settings window.
+pub(crate) fn filters_ui(ui: &mut egui::Ui, filters: &mut Vec<PointFilter>, cloud: &CloudFacts) {
+    let mut remove = None;
+    for (index, filter) in filters.iter_mut().enumerate() {
+        if filter_ui(ui, index, filter, cloud) {
+            remove = Some(index);
+        }
+    }
+    if let Some(index) = remove {
+        filters.remove(index);
+    }
+    prop_control(ui, "add_filter", |ui| {
+        let full = filters.len() >= MAX_FILTERS;
+        let add = ui
+            .add_enabled(!full, egui::Button::new("Add filter").small())
+            .on_hover_text("Add a filter, to draw only the points that pass it")
+            .on_disabled_hover_text(format!(
+                "At most {MAX_FILTERS} filters apply at once: remove one to add another"
+            ));
+        if add.clicked() {
+            filters.push(new_filter());
+        }
+    });
+}
+
+/// A new filter, which hides nothing yet: classification, which every file
+/// has, at least 0.
+fn new_filter() -> PointFilter {
+    PointFilter {
+        dimension: FilterDimension::Classification,
+        comparison: Comparison::GreaterOrEqual,
+        value: 0.0,
+    }
+}
+
+/// How a comparison reads in words, for its tooltip.
+fn comparison_hint(comparison: Comparison) -> &'static str {
+    match comparison {
+        Comparison::Greater => "Draw points whose value is greater than the number",
+        Comparison::GreaterOrEqual => "Draw points whose value is at least the number",
+        Comparison::Less => "Draw points whose value is less than the number",
+        Comparison::LessOrEqual => "Draw points whose value is at most the number",
+        Comparison::Equal => "Draw points whose value is the number",
+        Comparison::NotEqual => "Draw points whose value isn't the number",
+    }
+}
+
+/// One filter's rows: "Filter n" and its dimension with a button to remove
+/// it, then the comparison and the number under them, then which cloud it
+/// doesn't apply to, if one lacks its dimension. Returns whether the remove
+/// button was clicked.
+fn filter_ui(
+    ui: &mut egui::Ui,
+    index: usize,
+    filter: &mut PointFilter,
+    cloud: &CloudFacts,
+) -> bool {
+    let number = index + 1;
+    let height = ui.spacing().interact_size.y;
+    let gap = ui.spacing().item_spacing.x;
+    let mut remove = false;
+    ui.push_id(("filter", index), |ui| {
+        prop_row(ui, &format!("Filter {number}"), |ui| {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - height - gap).max(height);
+                let dimension = ui
+                    .allocate_ui(egui::vec2(width, height), |ui| {
+                        let shown = filter.dimension.label().to_owned();
+                        choice_combo(ui, "dimension", shown, |ui| {
+                            for dimension in &cloud.filterable {
+                                let selected = *dimension == filter.dimension;
+                                if ui
+                                    .add(egui::Button::selectable(selected, dimension.label()))
+                                    .clicked()
+                                {
+                                    // Comparison and number stay as they were.
+                                    filter.dimension = dimension.clone();
+                                }
+                            }
+                        })
+                    })
+                    .inner
+                    .on_hover_text("The dimension this filter tests");
+                remove = remove_button(ui, &format!("Remove filter {number}")).clicked();
+                dimension
+            })
+            .inner
+        });
+        prop_control(ui, "test", |ui| {
+            ui.horizontal(|ui| {
+                let width = (height * 2.75).round();
+                let comparison = filter.comparison;
+                let combo = ui
+                    .allocate_ui(egui::vec2(width, height), |ui| {
+                        choice_combo(ui, "comparison", comparison.label(), |ui| {
+                            for option in Comparison::ALL {
+                                ui.selectable_value(&mut filter.comparison, option, option.label())
+                                    .on_hover_text(comparison_hint(option));
+                            }
+                        })
+                    })
+                    .inner
+                    .on_hover_text(comparison_hint(comparison));
+                name_for_accesskit(ui, &combo, &format!("Filter {number} comparison"));
+                let field = ui.add(value_field(filter));
+                name_for_accesskit(ui, &field, &format!("Filter {number} value"));
+            });
+        });
+        let missing = cloud
+            .shown_filterable
+            .iter()
+            .find(|(_, filterable)| !filterable.contains(&filter.dimension));
+        if let Some((name, _)) = missing {
+            let note = format!(
+                "{name} has no {}, so this filter doesn't apply to it.",
+                filter.dimension.label()
+            );
+            prop_control(ui, "missing", |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(note).weak()).wrap());
+            });
+        }
+    });
+    remove
+}
+
+/// A filter's number: any finite number can be typed, as the dimension's
+/// range isn't known. Dragging spans the classes for classification, else
+/// as much again as the number either way (at least 1), so it moves in
+/// steps that suit the number's size.
+fn value_field(filter: &mut PointFilter) -> NumberField<'_> {
+    let (drag_range, step, precision) = match filter.dimension {
+        FilterDimension::Classification => (0.0..=255.0, 1.0, 1.0),
+        FilterDimension::Scalar(_) => {
+            let value = filter.value;
+            let reach = value.abs().max(1.0);
+            let precision = range_precision(reach);
+            (value - reach..=value + reach, precision * 10.0, precision)
+        }
+    };
+    NumberField::new(&mut filter.value, f64::MIN..=f64::MAX, "filter value")
+        .drag_range(drag_range)
+        .step(step)
+        .precision(precision)
+        // As typed, not rounded to the precision dragged to.
+        .formatter(|value| value.to_string())
+        .parser(|text| {
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+        })
+}
+
+/// Names `response`'s widget `name` for AccessKit, for a control with no
+/// label of its own beside it.
+fn name_for_accesskit(ui: &egui::Ui, response: &egui::Response, name: &str) {
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label(name));
+}
+
+/// A small square button with a cross, which removes something; `name`
+/// labels it for AccessKit and its tooltip.
+fn remove_button(ui: &mut egui::Ui, name: &str) -> egui::Response {
+    let side = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+        }
+        let color = if response.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let cross = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side * 0.36));
+        let stroke = egui::Stroke::new(1.25, color);
+        let painter = ui.painter();
+        painter.line_segment([cross.left_top(), cross.right_bottom()], stroke);
+        painter.line_segment([cross.right_top(), cross.left_bottom()], stroke);
+    }
+    response.on_hover_text(name)
 }
 
 /// Asks to save the rendering settings as the defaults, in the user
@@ -568,7 +781,8 @@ fn class_label(ui: &egui::Ui, class: u8) -> egui::text::LayoutJob {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_count;
+    use super::{new_filter, parse_count};
+    use crate::filter::{Comparison, FilterDimension};
 
     #[test]
     fn parse_count_should_read_counts_as_shown_and_as_digits() {
@@ -577,5 +791,15 @@ mod tests {
         assert_eq!(parse_count("750 k"), Some(750e3));
         assert_eq!(parse_count("5,000,000"), Some(5e6));
         assert_eq!(parse_count("lots"), None);
+    }
+
+    #[test]
+    fn new_filter_should_test_the_class_and_hide_nothing() {
+        let added = new_filter();
+        assert_eq!(added.dimension, FilterDimension::Classification);
+        assert_eq!(added.comparison, Comparison::GreaterOrEqual);
+        assert_eq!(added.value, 0.0);
+        // Every class is at least 0.
+        assert!((0..=255).all(|class| added.keeps(f64::from(class))));
     }
 }

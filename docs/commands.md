@@ -101,6 +101,7 @@ bound in `keybindings`.
 | Colour by classification | | `display.color_class` | yes |
 | Colour by dimension (intensity, …) | | `display.color_dimension` | yes |
 | Colour by difference between the clouds | | `display.color_difference` | yes |
+| Clear filters (remove every filter in the **Filters** section) | | `display.clear_filters` | yes |
 
 ### Export
 

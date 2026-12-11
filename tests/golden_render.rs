@@ -1091,3 +1091,162 @@ fn render_over_http_should_match_render_from_file() {
         "file and HTTP renders differ"
     );
 }
+
+/// The flags of the filtered top views: straight down, coloured by height,
+/// with no shading, so a point's pixels depend only on it.
+const TOP_HEIGHT: [&str; 7] = [
+    "--view",
+    "top",
+    "--color",
+    "height",
+    "--no-edl",
+    "--point-size",
+    "3",
+];
+
+/// From above, coloured by height, keeping only points with a Confidence
+/// over 0.32: the trees (0.1 to 0.3) are gone, so where the tallest one's
+/// yellow tip was is the ground under it, while the ground (0.35 and up),
+/// the building and the hedge are drawn exactly as without the filter.
+#[test]
+fn a_confidence_filter_should_leave_out_the_trees_whatever_the_colouring() {
+    let dims = common::fixture_dims();
+    let Some(plain) = render_source("top_height_dims", &dims, &TOP_HEIGHT) else {
+        return;
+    };
+    let filtered = [&TOP_HEIGHT[..], &["--filter", "Confidence > 0.32"]].concat();
+    let Some(image) = render_source("top_height_confidence_filter", &dims, &filtered) else {
+        return;
+    };
+    let (_, bbox) = drawn(&plain);
+    assert_eq!(drawn(&image).1, bbox, "the site's corners are ground");
+    let [r, g, _] = site_colour(&plain, bbox, 80.0, 15.0);
+    assert!(
+        r > 120 && g > 150,
+        "the tree's tip unfiltered at ({r}, {g}, _)"
+    );
+    let [r, g, b] = site_colour(&image, bbox, 80.0, 15.0);
+    assert!(
+        g < 100 && b > r,
+        "the tallest tree filtered at ({r}, {g}, {b})"
+    );
+    // Away from the trees nothing changed: the building and the open
+    // ground in the west.
+    for (east, north) in [(21.0, 44.0), (10.0, 30.0), (20.0, 10.0)] {
+        assert_eq!(
+            site_colour(&image, bbox, east, north),
+            site_colour(&plain, bbox, east, north),
+            "at {east}, {north} m"
+        );
+    }
+    assert_matches_golden("top_height_confidence_filter", &image);
+}
+
+/// Filtering by class from the default view, coloured by RGB: without the
+/// ground, only the building, the hedge and the trees are left.
+#[test]
+fn a_classification_filter_should_leave_out_the_ground_in_rgb() {
+    let Some(all) = render("default_rgb_all", &[]) else {
+        return;
+    };
+    let Some(image) = render(
+        "default_rgb_no_ground",
+        &["--filter", "classification != 2"],
+    ) else {
+        return;
+    };
+    let ((all_count, _), (count, _)) = (drawn(&all), drawn(&image));
+    // The ground is most of the site.
+    assert!(count * 3 < all_count, "{count} of {all_count} pixels drawn");
+    assert!(count > 300, "{count} pixels drawn");
+    assert_matches_golden("default_rgb_no_ground", &image);
+}
+
+/// Hiding a class while colouring by class and filtering it out draw the
+/// same pixels.
+#[test]
+fn a_classification_filter_should_draw_what_hiding_the_class_does() {
+    let flags = [
+        "--view",
+        "top",
+        "--color",
+        "classification",
+        "--no-edl",
+        "--point-size",
+        "3",
+    ];
+    let hidden = [&flags[..], &["--hide-class", "2"]].concat();
+    let Some(hidden) = render("top_classification_hidden", &hidden) else {
+        return;
+    };
+    let filtered = [&flags[..], &["--filter", "classification ne 2"]].concat();
+    let Some(filtered) = render("top_classification_filtered", &filtered) else {
+        return;
+    };
+    assert!(hidden.pixels == filtered.pixels, "the renders differ");
+}
+
+/// A filter every point passes draws exactly what no filter does, and one
+/// none passes draws nothing at all, eye-dome lighting included.
+#[test]
+fn filters_keeping_everything_or_nothing_should_draw_all_or_nothing() {
+    let Some(plain) = render("default_unfiltered", &[]) else {
+        return;
+    };
+    let Some(everything) = render("default_keep_all", &["--filter", "classification >= 0"]) else {
+        return;
+    };
+    assert!(
+        plain.pixels == everything.pixels,
+        "keeping every point changed the render"
+    );
+    let Some(nothing) = render("default_keep_none", &["--filter", "classification > 255"]) else {
+        return;
+    };
+    let background = background(&plain);
+    assert!(
+        nothing.pixels.iter().all(|pixel| *pixel == background),
+        "something drawn though every point fails the filter"
+    );
+}
+
+/// The difference colouring compares only the points the filters keep:
+/// without high vegetation (class 5) the removed tree isn't in either cloud,
+/// so nothing is only in A, while the shed (a building) is still only in B.
+#[test]
+fn filters_should_apply_to_the_difference_colouring() {
+    let mut flags = DIFFERENCE.to_vec();
+    flags.extend(["--view", "top", "--filter", "classification != 5"]);
+    let Some(image) = render_compared("difference_top_no_trees", &common::fixture_b(), &flags)
+    else {
+        return;
+    };
+    let (only_a, only_b) = (
+        pixels_of(&image, Kind::OnlyA).len(),
+        pixels_of(&image, Kind::OnlyB).len(),
+    );
+    eprintln!("{only_a} pixels only in A, {only_b} only in B");
+    assert_eq!(only_a, 0);
+    assert!(only_b > 60, "{only_b} pixels only in B");
+}
+
+/// A filter of a dimension one cloud doesn't have leaves that cloud's points
+/// alone: compared with the fixture, which has no Confidence, the fixture's
+/// trees are still drawn where the filter took the first cloud's away.
+#[test]
+fn a_filter_should_not_apply_to_a_cloud_without_its_dimension() {
+    let fixture = common::fixture();
+    let mut flags = vec!["--compare", fixture.to_str().unwrap()];
+    flags.extend(TOP_HEIGHT);
+    flags.extend(["--filter", "Confidence > 0.32"]);
+    let Some(image) = render_source(
+        "top_height_filter_one_cloud",
+        &common::fixture_dims(),
+        &flags,
+    ) else {
+        return;
+    };
+    let (_, bbox) = drawn(&image);
+    let [r, g, _] = site_colour(&image, bbox, 80.0, 15.0);
+    assert!(r > 120 && g > 150, "the tree's tip at ({r}, {g}, _)");
+}
