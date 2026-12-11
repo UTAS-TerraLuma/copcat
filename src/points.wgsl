@@ -62,8 +62,10 @@ struct Node {
     // How many of `filters` apply: a point is drawn only if it passes them
     // all. Only the `_filtered` entry points read them.
     filter_count: u32,
+    // Which of the frame's drawn nodes this is, counting from 1: what
+    // `fs_pick` reports a point of this node as.
+    pick_id: u32,
     // A uniform's array must start at a multiple of 16 bytes.
-    _padding0: u32,
     _padding1: u32,
     _padding2: u32,
     filters: array<Filter, 4>,
@@ -86,104 +88,112 @@ const NO_VALUE_GREY = vec3<f32>(0.5, 0.5, 0.5);
 
 @group(1) @binding(0) var<uniform> node: Node;
 
+// Which quad corner, and which point, a vertex is.
+struct Ids {
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) point: u32,
+};
+
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) corner: vec2<f32>,
     @location(1) color: vec3<f32>,
+    // (the node's `pick_id`, the point's index in it), for `fs_pick`.
+    @location(2) @interpolate(flat) pick: vec2<u32>,
 };
 
 @vertex
 fn vs_height(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
 ) -> VertexOutput {
-    return height_vertex(vertex_index, position, position);
+    return height_vertex(ids, position, position);
 }
 
 @vertex
 fn vs_rgb(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     // Unorm16x4: the GPU divides the stored u16s by 65535.
     @location(1) color: vec4<f32>,
 ) -> VertexOutput {
-    return rgb_vertex(vertex_index, position, position, color);
+    return rgb_vertex(ids, position, position, color);
 }
 
 @vertex
 fn vs_class(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) classification: u32,
 ) -> VertexOutput {
-    return class_vertex(vertex_index, position, position, classification);
+    return class_vertex(ids, position, position, classification);
 }
 
 @vertex
 fn vs_dimension(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) value: f32,
 ) -> VertexOutput {
-    return dimension_vertex(vertex_index, position, position, value);
+    return dimension_vertex(ids, position, position, value);
 }
 
 @vertex
 fn vs_height_lifted(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(2) height: f32,
 ) -> VertexOutput {
-    return height_vertex(vertex_index, vec3(position.xy, height), position);
+    return height_vertex(ids, vec3(position.xy, height), position);
 }
 
 @vertex
 fn vs_rgb_lifted(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) height: f32,
 ) -> VertexOutput {
-    return rgb_vertex(vertex_index, vec3(position.xy, height), position, color);
+    return rgb_vertex(ids, vec3(position.xy, height), position, color);
 }
 
 @vertex
 fn vs_class_lifted(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) classification: u32,
     @location(2) height: f32,
 ) -> VertexOutput {
-    return class_vertex(vertex_index, vec3(position.xy, height), position, classification);
+    return class_vertex(ids, vec3(position.xy, height), position, classification);
 }
 
 @vertex
 fn vs_dimension_lifted(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) value: f32,
     @location(2) height: f32,
 ) -> VertexOutput {
-    return dimension_vertex(vertex_index, vec3(position.xy, height), position, value);
+    return dimension_vertex(ids, vec3(position.xy, height), position, value);
 }
 
 // The same eight, filtered: each first drops the point if it fails a filter.
 
 @vertex
 fn vs_height_filtered(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(3) filter_values: vec4<f32>,
 ) -> VertexOutput {
     if fails_filters(filter_values) {
         return dropped();
     }
-    return height_vertex(vertex_index, position, position);
+    return height_vertex(ids, position, position);
 }
 
 @vertex
 fn vs_rgb_filtered(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(3) filter_values: vec4<f32>,
@@ -191,12 +201,12 @@ fn vs_rgb_filtered(
     if fails_filters(filter_values) {
         return dropped();
     }
-    return rgb_vertex(vertex_index, position, position, color);
+    return rgb_vertex(ids, position, position, color);
 }
 
 @vertex
 fn vs_class_filtered(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) classification: u32,
     @location(3) filter_values: vec4<f32>,
@@ -204,12 +214,12 @@ fn vs_class_filtered(
     if fails_filters(filter_values) {
         return dropped();
     }
-    return class_vertex(vertex_index, position, position, classification);
+    return class_vertex(ids, position, position, classification);
 }
 
 @vertex
 fn vs_dimension_filtered(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) value: f32,
     @location(3) filter_values: vec4<f32>,
@@ -217,12 +227,12 @@ fn vs_dimension_filtered(
     if fails_filters(filter_values) {
         return dropped();
     }
-    return dimension_vertex(vertex_index, position, position, value);
+    return dimension_vertex(ids, position, position, value);
 }
 
 @vertex
 fn vs_height_lifted_filtered(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(2) height: f32,
     @location(3) filter_values: vec4<f32>,
@@ -230,12 +240,12 @@ fn vs_height_lifted_filtered(
     if fails_filters(filter_values) {
         return dropped();
     }
-    return height_vertex(vertex_index, vec3(position.xy, height), position);
+    return height_vertex(ids, vec3(position.xy, height), position);
 }
 
 @vertex
 fn vs_rgb_lifted_filtered(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) height: f32,
@@ -244,12 +254,12 @@ fn vs_rgb_lifted_filtered(
     if fails_filters(filter_values) {
         return dropped();
     }
-    return rgb_vertex(vertex_index, vec3(position.xy, height), position, color);
+    return rgb_vertex(ids, vec3(position.xy, height), position, color);
 }
 
 @vertex
 fn vs_class_lifted_filtered(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) classification: u32,
     @location(2) height: f32,
@@ -258,12 +268,12 @@ fn vs_class_lifted_filtered(
     if fails_filters(filter_values) {
         return dropped();
     }
-    return class_vertex(vertex_index, vec3(position.xy, height), position, classification);
+    return class_vertex(ids, vec3(position.xy, height), position, classification);
 }
 
 @vertex
 fn vs_dimension_lifted_filtered(
-    @builtin(vertex_index) vertex_index: u32,
+    ids: Ids,
     @location(0) position: vec3<f32>,
     @location(1) value: f32,
     @location(2) height: f32,
@@ -272,7 +282,7 @@ fn vs_dimension_lifted_filtered(
     if fails_filters(filter_values) {
         return dropped();
     }
-    return dimension_vertex(vertex_index, vec3(position.xy, height), position, value);
+    return dimension_vertex(ids, vec3(position.xy, height), position, value);
 }
 
 // Whether a point whose filter values are `values` fails any of the node's
@@ -313,16 +323,16 @@ fn is_nan(value: f32) -> bool {
 // `position` is where the point is drawn; `in_octree` is where it is in the
 // octree (its file Z), which tells which octant of its node it's in.
 
-fn height_vertex(vertex_index: u32, position: vec3<f32>, in_octree: vec3<f32>) -> VertexOutput {
+fn height_vertex(ids: Ids, position: vec3<f32>, in_octree: vec3<f32>) -> VertexOutput {
     if node.no_value > 0.0 {
-        return point_vertex(vertex_index, position, in_octree, NO_VALUE_GREY);
+        return point_vertex(ids, position, in_octree, NO_VALUE_GREY);
     }
     let t = clamp((position.z - u.z_min) / max(u.z_max - u.z_min, 1e-6), 0.0, 1.0);
-    return point_vertex(vertex_index, position, in_octree, viridis(t));
+    return point_vertex(ids, position, in_octree, viridis(t));
 }
 
 fn dimension_vertex(
-    vertex_index: u32,
+    ids: Ids,
     position: vec3<f32>,
     in_octree: vec3<f32>,
     value: f32,
@@ -331,21 +341,21 @@ fn dimension_vertex(
     let span = range.y - range.x;
     // A range given backwards runs the ramp backwards.
     let t = clamp((value - range.x) / select(span, 1e-6, abs(span) < 1e-6), 0.0, 1.0);
-    return point_vertex(vertex_index, position, in_octree, viridis(t));
+    return point_vertex(ids, position, in_octree, viridis(t));
 }
 
 fn rgb_vertex(
-    vertex_index: u32,
+    ids: Ids,
     position: vec3<f32>,
     in_octree: vec3<f32>,
     color: vec4<f32>,
 ) -> VertexOutput {
     let rgb = min(color.rgb * node.color_scale, vec3(1.0));
-    return point_vertex(vertex_index, position, in_octree, rgb);
+    return point_vertex(ids, position, in_octree, rgb);
 }
 
 fn class_vertex(
-    vertex_index: u32,
+    ids: Ids,
     position: vec3<f32>,
     in_octree: vec3<f32>,
     classification: u32,
@@ -354,7 +364,7 @@ fn class_vertex(
     if entry.w <= 0.0 {
         return dropped();
     }
-    return point_vertex(vertex_index, position, in_octree, entry.rgb);
+    return point_vertex(ids, position, in_octree, entry.rgb);
 }
 
 // The point's diameter in pixels, when its clip-space w is `w`. Must match
@@ -381,7 +391,7 @@ fn diameter_px(w: f32, in_octree: vec3<f32>) -> f32 {
 }
 
 fn point_vertex(
-    vertex_index: u32,
+    ids: Ids,
     position: vec3<f32>,
     in_octree: vec3<f32>,
     color: vec3<f32>,
@@ -390,7 +400,7 @@ fn point_vertex(
         vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
         vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0),
     );
-    let corner = corners[vertex_index];
+    let corner = corners[ids.vertex];
 
     if is_clipped(position) {
         return dropped();
@@ -406,6 +416,7 @@ fn point_vertex(
     out.clip_position = vec4(center.xy + offset, center.zw);
     out.corner = corner;
     out.color = color;
+    out.pick = vec2(node.pick_id, ids.point);
     return out;
 }
 
@@ -434,6 +445,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     return vec4(in.color, 1.0);
+}
+
+// Instead of a colour, which point this is and how deep, for reading back
+// the point under one pixel: (the node's pick id, the point's index, the
+// depth's bits, 1). The pick pass draws into a target of just that pixel.
+@fragment
+fn fs_pick(in: VertexOutput) -> @location(0) vec4<u32> {
+    if dot(in.corner, in.corner) > 1.0 {
+        discard;
+    }
+    return vec4(in.pick.x, in.pick.y, bitcast<u32>(in.clip_position.z), 1u);
 }
 
 // Polynomial fit of the viridis colour map (https://www.shadertoy.com/view/WlfXRN).

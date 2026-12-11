@@ -33,7 +33,7 @@ use copc_streaming::VoxelKey;
 use eframe::egui;
 use eframe::egui::mutex::RwLock;
 use eframe::egui_wgpu::{self, wgpu};
-use glam::{Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::camera::{OrbitCamera, Projection};
@@ -46,6 +46,7 @@ use crate::grid::{self, GridStyle};
 use crate::heights::{HeightKind, PerHeight};
 use crate::loader::NodeData;
 use crate::lod;
+use crate::pick::{self, PickHit, PickedPoint, PointPick};
 use crate::subcloud::Footprint;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -108,8 +109,11 @@ struct NodeUniforms {
     scalar_range: [f32; 2],
     /// How many of `filters` apply to the node's points.
     filter_count: u32,
+    /// Which of the frame's drawn nodes this is, counting from 1, as the
+    /// pick pass reports it.
+    pick_id: u32,
     /// Where WGSL puts `filters`: at a multiple of 16 bytes.
-    _padding: [u32; 3],
+    _padding: [u32; 2],
     filters: [FilterUniform; MAX_FILTERS],
 }
 
@@ -132,7 +136,8 @@ impl NodeUniforms {
             no_value: if scalar.no_value { 1.0 } else { 0.0 },
             scalar_range: scalar.range,
             filter_count: filters.count,
-            _padding: [0; 3],
+            pick_id: 0,
+            _padding: [0; 2],
             filters: filters.filters,
         }
     }
@@ -638,6 +643,9 @@ pub struct PointRenderer {
     /// Draws the points of nodes some filter applies to, dropping those
     /// that fail.
     filtered_point_pipelines: PointPipelines,
+    /// Draw which point is where instead, for the pick pass: see
+    /// [`Viewport::request_pick`].
+    pick_pipelines: PerFilter<PickPipelines>,
     line_pipeline: wgpu::RenderPipeline,
     edl_pipeline: wgpu::RenderPipeline,
     marker_pipeline: wgpu::RenderPipeline,
@@ -708,6 +716,87 @@ pub struct Viewport {
     markers: Vec<MarkerDisc>,
     marker_buffer: Option<GrowingBuffer>,
     probes: Probes,
+    picking: Picking,
+}
+
+/// What the pick pass draws: per pixel, `(the node's pick id, the point's
+/// index, the depth's bits, 1)`, or zeros where no point is. See `fs_pick`.
+const PICK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
+/// Bytes of a picked point's values as copied back: position (12) at 0,
+/// colour (8) at 16, class (4) at 24, value of a dimension (4) at 28, then
+/// each extra height (4) from 32.
+const PICKED_POINT_BYTES: u64 = 48;
+
+/// One thing for nodes no filter applies to, one for the rest.
+struct PerFilter<T> {
+    plain: T,
+    filtered: T,
+}
+
+impl<T> PerFilter<T> {
+    fn get(&self, filtered: bool) -> &T {
+        if filtered {
+            &self.filtered
+        } else {
+            &self.plain
+        }
+    }
+}
+
+/// Finding the point drawn at one pixel: see [`Viewport::request_pick`].
+/// Two read-backs, each a frame or so behind: which point is there (and how
+/// deep), then that point's values from its node's buffers.
+#[derive(Default)]
+struct Picking {
+    /// The pixel to pick in the next draw, if any.
+    wanted: Option<[u32; 2]>,
+    /// What the last pick drawn was asked under, so a still view isn't
+    /// picked again.
+    last_asked: Option<u64>,
+    /// Drawn, and being copied back.
+    drawn: Option<PickDrawn>,
+    /// The values of the point found, being copied back.
+    reading: Option<PickReading>,
+    /// Made on the first pick.
+    resources: Option<PickResources>,
+    /// The last answer.
+    answer: Option<PointPick>,
+    /// The submission the pick, or its point's values, went to the GPU in.
+    submitted: Option<wgpu::SubmissionIndex>,
+}
+
+/// A pick drawn and on its way back: what's needed to make sense of it.
+struct PickDrawn {
+    pixel: [u32; 2],
+    size: [u32; 2],
+    view_projection: Mat4,
+    /// The frame's drawn nodes, in pick id order (from 1).
+    nodes: Vec<NodeId>,
+}
+
+/// A picked point's values on their way back, and which of them it has.
+struct PickReading {
+    node: NodeId,
+    index: u32,
+    has_color: bool,
+    /// The dimension its node was loaded with, and the offset taken off.
+    scalar: Option<(ScalarDimension, f64)>,
+    has_height: PerHeight<bool>,
+}
+
+/// The pick pass's own uniforms (its matrix blows the pixels round one up to
+/// the whole target), target, and read-back buffers.
+struct PickResources {
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    /// [`pick::PICK_SIDE_PX`] square of [`PICK_FORMAT`].
+    color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    ids_readback: wgpu::Buffer,
+    ids_mapped: Arc<AtomicBool>,
+    values_readback: wgpu::Buffer,
+    values_mapped: Arc<AtomicBool>,
 }
 
 /// The depth read back under markers, to tell which the cloud hides.
@@ -760,6 +849,30 @@ impl Viewport {
     /// their answers.
     pub fn is_probing(&self) -> bool {
         !self.probes.in_flight.is_empty()
+    }
+
+    /// Finds the point drawn at `pixel` (physical pixels from the top left)
+    /// in the next draw, and keeps finding it in later draws while the
+    /// view changes, until asked for another pixel or `None`. The answer
+    /// comes back a frame or so later, in [`Viewport::pick`]: the point
+    /// nearest the eye whose disc covers the pixel's centre, of those drawn
+    /// (so not of hidden classes, filtered out or outside the clip), or
+    /// none.
+    pub fn request_pick(&mut self, pixel: Option<[u32; 2]>) {
+        self.picking.wanted = pixel;
+    }
+
+    /// The last pick's answer, if any has come back. Check it's still
+    /// under the pointer with [`PointPick::under`]: the view may have moved
+    /// since.
+    pub fn pick(&self) -> Option<&PointPick> {
+        self.picking.answer.as_ref()
+    }
+
+    /// Whether a pick is still on the GPU, so another frame will bring its
+    /// answer.
+    pub fn is_picking(&self) -> bool {
+        self.picking.drawn.is_some() || self.picking.reading.is_some()
     }
 }
 
@@ -852,38 +965,14 @@ impl PointPipelines {
         filtered: bool,
     ) -> Self {
         let pipeline = |colouring: &str, values: Option<&wgpu::VertexBufferLayout>, lifted| {
-            let lifted_suffix = if lifted { "_lifted" } else { "" };
-            let filtered_suffix = if filtered { "_filtered" } else { "" };
-            let name = format!("{colouring}{lifted_suffix}{filtered_suffix}");
-            // A slot with no buffer leaves the others where the shader
-            // expects them.
-            let mut slots = vec![Some(buffers.position.clone()), values.cloned()];
-            if lifted {
-                slots.push(Some(buffers.height.clone()));
-            }
-            if filtered {
-                slots.resize(3, None);
-                slots.push(Some(buffers.filter.clone()));
-            }
-            while matches!(slots.last(), Some(None)) {
-                slots.pop();
-            }
-            create_pipeline(
-                device,
-                PipelineConfig {
-                    label: &format!("{name}_pipeline"),
-                    layout,
-                    shader,
-                    vertex_entry: &format!("vs_{name}"),
-                    vertex_buffers: &slots,
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    depth: Some(DepthTest {
-                        write: true,
-                        compare: wgpu::CompareFunction::Less,
-                    }),
-                    blend: None,
-                },
-            )
+            let variant = PointVariant {
+                colouring,
+                values,
+                lifted,
+                filtered,
+                pick: false,
+            };
+            point_pipeline(device, layout, shader, buffers, variant)
         };
         Self {
             height: pipeline("height", None, false),
@@ -915,6 +1004,111 @@ impl PointPipelines {
             (PointColor::Rgb { .. }, true) => &self.rgb_lifted,
             (PointColor::Classification, false) => &self.class,
             (PointColor::Classification, true) => &self.class_lifted,
+        }
+    }
+}
+
+/// Which of `points.wgsl`'s vertex entry points a point pipeline runs, and
+/// whether it draws colours (`fs_main`) or which point is where
+/// (`fs_pick`, into [`PICK_FORMAT`]).
+struct PointVariant<'a> {
+    colouring: &'a str,
+    /// The colouring's values, bound in slot 1, if it reads any.
+    values: Option<&'a wgpu::VertexBufferLayout<'a>>,
+    lifted: bool,
+    filtered: bool,
+    pick: bool,
+}
+
+fn point_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    buffers: &PointBuffers<'_>,
+    variant: PointVariant<'_>,
+) -> wgpu::RenderPipeline {
+    let lifted_suffix = if variant.lifted { "_lifted" } else { "" };
+    let filtered_suffix = if variant.filtered { "_filtered" } else { "" };
+    let name = format!("{}{lifted_suffix}{filtered_suffix}", variant.colouring);
+    // A slot with no buffer leaves the others where the shader expects them.
+    let mut slots = vec![Some(buffers.position.clone()), variant.values.cloned()];
+    if variant.lifted {
+        slots.push(Some(buffers.height.clone()));
+    }
+    if variant.filtered {
+        slots.resize(3, None);
+        slots.push(Some(buffers.filter.clone()));
+    }
+    while matches!(slots.last(), Some(None)) {
+        slots.pop();
+    }
+    let (fragment, format, pick_suffix) = if variant.pick {
+        ("fs_pick", PICK_FORMAT, "_pick")
+    } else {
+        ("fs_main", COLOR_FORMAT, "")
+    };
+    create_pipeline_into(
+        device,
+        PipelineConfig {
+            label: &format!("{name}{pick_suffix}_pipeline"),
+            layout,
+            shader,
+            vertex_entry: &format!("vs_{name}"),
+            vertex_buffers: &slots,
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            depth: Some(DepthTest {
+                write: true,
+                compare: wgpu::CompareFunction::Less,
+            }),
+            blend: None,
+        },
+        fragment,
+        format,
+    )
+}
+
+/// The pipelines the pick pass draws points with. Colour doesn't matter
+/// there, only which points are drawn: colouring by class hides classes,
+/// and the others draw every point, like the height pipeline does.
+struct PickPipelines {
+    height: wgpu::RenderPipeline,
+    class: wgpu::RenderPipeline,
+    height_lifted: wgpu::RenderPipeline,
+    class_lifted: wgpu::RenderPipeline,
+}
+
+impl PickPipelines {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        buffers: &PointBuffers<'_>,
+        filtered: bool,
+    ) -> Self {
+        let pipeline = |colouring: &str, values: Option<&wgpu::VertexBufferLayout>, lifted| {
+            let variant = PointVariant {
+                colouring,
+                values,
+                lifted,
+                filtered,
+                pick: true,
+            };
+            point_pipeline(device, layout, shader, buffers, variant)
+        };
+        Self {
+            height: pipeline("height", None, false),
+            class: pipeline("class", Some(&buffers.class), false),
+            height_lifted: pipeline("height", None, true),
+            class_lifted: pipeline("class", Some(&buffers.class), true),
+        }
+    }
+
+    fn pick(&self, by_class: bool, lifted: bool) -> &wgpu::RenderPipeline {
+        match (by_class, lifted) {
+            (false, false) => &self.height,
+            (true, false) => &self.class,
+            (false, true) => &self.height_lifted,
+            (true, true) => &self.class_lifted,
         }
     }
 }
@@ -1041,6 +1235,10 @@ impl PointRenderer {
             PointPipelines::new(device, &layout, &points_shader, &point_buffers, false);
         let filtered_point_pipelines =
             PointPipelines::new(device, &layout, &points_shader, &point_buffers, true);
+        let pick_pipelines = PerFilter {
+            plain: PickPipelines::new(device, &layout, &points_shader, &point_buffers, false),
+            filtered: PickPipelines::new(device, &layout, &points_shader, &point_buffers, true),
+        };
 
         let line_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
         let line_pipeline = create_pipeline(
@@ -1254,6 +1452,7 @@ impl PointRenderer {
             egui_renderer,
             point_pipelines,
             filtered_point_pipelines,
+            pick_pipelines,
             line_pipeline,
             edl_pipeline,
             marker_pipeline,
@@ -1320,6 +1519,7 @@ impl PointRenderer {
             markers: Vec::new(),
             marker_buffer: None,
             probes: Probes::default(),
+            picking: Picking::default(),
         }
     }
 
@@ -1407,7 +1607,8 @@ impl PointRenderer {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
-                usage: wgpu::BufferUsages::VERTEX,
+                // COPY_SRC so a picked point's values can be read back.
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
             })
         };
         let filters = (!data.filters.is_empty()).then(|| {
@@ -1657,6 +1858,7 @@ impl PointRenderer {
         }
         self.upload_lines(lines);
         self.read_probes(viewport);
+        self.read_pick(&mut viewport.picking);
         self.upload_markers(viewport);
         self.write_uniforms(viewport, size, camera, style);
         let drawable: Vec<NodeId> = visible
@@ -1704,6 +1906,7 @@ impl PointRenderer {
                 &draws,
             );
         }
+        let picking = self.pick_pass(&mut encoder, viewport, size, camera, style, &draws);
 
         // After the points (or the difference pass, which writes their
         // depth), so it can draw only where none is, and before eye-dome
@@ -1794,7 +1997,7 @@ impl PointRenderer {
 
         // egui submits its own work later on the same queue, so this draw is
         // guaranteed to finish before egui samples the texture.
-        self.queue.submit([encoder.finish()]);
+        let submitted = self.queue.submit([encoder.finish()]);
         if probing && let Some(readback) = &viewport.probes.readback {
             let mapped = viewport.probes.mapped.clone();
             readback
@@ -1805,7 +2008,364 @@ impl PointRenderer {
                     }
                 });
         }
+        if picking && let Some(resources) = &viewport.picking.resources {
+            map_when_done(&resources.ids_readback, &resources.ids_mapped);
+            viewport.picking.submitted = Some(submitted);
+        }
         viewport.target = Some(target);
+    }
+
+    /// Draws the nodes in `draws` that could reach the wanted pick's pixel
+    /// into the one-pixel pick target, as `fs_pick` does, and copies that
+    /// pixel to its read-back buffer: unless no pick is wanted, the last is
+    /// still on its way back, or nothing has changed since it. Returns
+    /// whether it drew one.
+    fn pick_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &mut Viewport,
+        size: [u32; 2],
+        camera: &OrbitCamera,
+        style: &PointStyle,
+        draws: &[NodeDraw],
+    ) -> bool {
+        let picking = &viewport.picking;
+        let Some(pixel) = picking.wanted.filter(|[x, y]| *x < size[0] && *y < size[1]) else {
+            return false;
+        };
+        if picking.drawn.is_some() {
+            return false;
+        }
+        let aspect = size[0] as f32 / size[1] as f32;
+        let view_projection = camera.view_projection(aspect);
+        let asked = pick_signature(pixel, size, view_projection, draws, style);
+        if picking.last_asked == Some(asked) {
+            return false;
+        }
+        if viewport.picking.resources.is_none() {
+            viewport.picking.resources = Some(self.create_pick_resources());
+        }
+        let picking = &mut viewport.picking;
+        picking.last_asked = Some(asked);
+        let resources = picking.resources.as_ref().expect("made above");
+
+        let mut uniforms = self.point_uniforms(size, camera, style);
+        let side = pick::PICK_SIDE_PX;
+        uniforms.view_proj =
+            (pick::pixel_matrix(pixel, size, side) * view_projection).to_cols_array_2d();
+        // The target's pixels are the view's, so a point `d` across is `d`.
+        uniforms.viewport_size = [side as f32; 2];
+        self.queue
+            .write_buffer(&resources.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        // Points are never drawn bigger than this, and the target reaches
+        // this far past the pixel.
+        let radius_px = style.adaptive.map_or(style.size_px, |size| size.max_px) / 2.0
+            + pick::PICK_REACH_PX as f32;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pick_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &resources.color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &resources.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &resources.bind_group, &[]);
+        for draw in draws {
+            let Some(node) = self.nodes.get(&draw.id) else {
+                continue;
+            };
+            let cloud = draw.id.cloud;
+            // The difference pass draws every class, like colouring by height.
+            let color = match style.difference {
+                Some(_) => PointColor::Height,
+                None => style.color[cloud],
+            };
+            // As in `point_pass`, which can't draw such a node in RGB.
+            if matches!(color, PointColor::Rgb { .. }) && node.colors.is_none() {
+                continue;
+            }
+            let lifted = node.heights[style.height[cloud]].as_ref();
+            // A lifted node's points aren't at their Z, so aren't in its
+            // box; the others are, and a node whose box is nowhere near the
+            // pixel needn't be drawn.
+            let near = lifted.is_some()
+                || pick::box_may_cover(
+                    view_projection,
+                    size,
+                    pixel,
+                    self.octree_shapes[cloud].node_cube(&draw.id.key),
+                    radius_px,
+                );
+            if !near {
+                continue;
+            }
+            let by_class = color == PointColor::Classification;
+            let filter_values = node.filters.as_ref().filter(|_| draw.filtered);
+            let pipelines = self.pick_pipelines.get(filter_values.is_some());
+            pass.set_pipeline(pipelines.pick(by_class, lifted.is_some()));
+            let offset = (draw.uniforms as u64 * self.node_stride) as u32;
+            pass.set_bind_group(1, &viewport.nodes.bind_group, &[offset]);
+            pass.set_vertex_buffer(0, node.positions.slice(..));
+            if by_class {
+                pass.set_vertex_buffer(1, node.classes.slice(..));
+            }
+            if let Some(heights) = lifted {
+                pass.set_vertex_buffer(2, heights.slice(..));
+            }
+            if let Some(filters) = filter_values {
+                pass.set_vertex_buffer(3, filters.values.slice(..));
+            }
+            pass.draw(0..VERTICES_PER_POINT, 0..node.count);
+        }
+        drop(pass);
+        encoder.copy_texture_to_buffer(
+            resources.color.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &resources.ids_readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    rows_per_image: None,
+                },
+            },
+            resources.color.size(),
+        );
+        picking.drawn = Some(PickDrawn {
+            pixel,
+            size,
+            view_projection,
+            nodes: draws.iter().map(|draw| draw.id).collect(),
+        });
+        true
+    }
+
+    fn create_pick_resources(&self) -> PickResources {
+        let device = &self.device;
+        let uniform_buffer = create_uniform_buffer(device, "pick_uniforms", size_of::<Uniforms>());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pick_bind_group"),
+            layout: &self.bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let side = pick::PICK_SIDE_PX;
+        let color = self.create_texture(
+            "pick_ids",
+            [side, side],
+            PICK_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = self
+            .create_texture(
+                "pick_depth",
+                [side, side],
+                DEPTH_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = |label, size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        };
+        PickResources {
+            uniform_buffer,
+            bind_group,
+            color,
+            color_view,
+            depth_view,
+            // A row of the target, 16 bytes a pixel, fits in one aligned row.
+            ids_readback: readback(
+                "pick_ids_readback",
+                u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT * side),
+            ),
+            ids_mapped: Arc::default(),
+            values_readback: readback("pick_values_readback", PICKED_POINT_BYTES),
+            values_mapped: Arc::default(),
+        }
+    }
+
+    /// Takes in whatever of the last pick the GPU has finished with: the
+    /// point's values, then which point it was, whose values it then asks
+    /// for.
+    fn read_pick(&self, picking: &mut Picking) {
+        if picking.drawn.is_none() && picking.reading.is_none() {
+            return;
+        }
+        // Waits for the submission with the pick in it, a frame ago, so
+        // normally done already, and runs the map callbacks. (Only polling
+        // isn't enough: on DX12 with WARP, which the UI tests use, nothing
+        // submitted finishes until something waits for it.)
+        let _ = match picking.submitted.take() {
+            Some(index) => self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            }),
+            None => self.device.poll(wgpu::PollType::Poll),
+        };
+        let Some(resources) = &picking.resources else {
+            return;
+        };
+        if picking.reading.is_some() && resources.values_mapped.swap(false, Ordering::Acquire) {
+            let reading = picking.reading.take().expect("checked above");
+            let point = {
+                let slice = resources.values_readback.slice(..);
+                slice
+                    .get_mapped_range()
+                    .ok()
+                    .map(|bytes| picked_point(&reading, &bytes))
+            };
+            resources.values_readback.unmap();
+            if let Some(hit) = picking
+                .answer
+                .as_mut()
+                .and_then(|answer| answer.hit.as_mut())
+                && hit.node == reading.node
+                && hit.index == reading.index
+            {
+                hit.point = point;
+            }
+        }
+        // The values buffer is free only once their last values are in.
+        if picking.reading.is_none()
+            && picking.drawn.is_some()
+            && resources.ids_mapped.swap(false, Ordering::Acquire)
+        {
+            let drawn = picking.drawn.take().expect("checked above");
+            let side = pick::PICK_SIDE_PX;
+            let texels = {
+                let slice = resources.ids_readback.slice(..);
+                slice.get_mapped_range().ok().map(|bytes| {
+                    let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+                    (0..side as usize * side as usize)
+                        .map(|i| {
+                            let at = (i / side as usize) * row + (i % side as usize) * 16;
+                            let words: &[u32] = bytemuck::cast_slice(&bytes[at..at + 16]);
+                            [words[0], words[1], words[2], words[3]]
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            resources.ids_readback.unmap();
+            let hit = texels.and_then(|texels| {
+                let [x, y] = pick::nearest_texel(&texels, side)?;
+                let [pick_id, index, depth, _] = texels[(y * side + x) as usize];
+                let node = *drawn.nodes.get((pick_id as usize).checked_sub(1)?)?;
+                let reach = pick::PICK_REACH_PX as f32;
+                let offset_px = Vec2::new(x as f32 - reach, y as f32 - reach);
+                let [width, height] = drawn.size.map(|length| length.max(1) as f32);
+                let seen_at = Vec2::new(drawn.pixel[0] as f32, drawn.pixel[1] as f32)
+                    + Vec2::splat(0.5)
+                    + offset_px;
+                let ndc = pick::to_ndc(seen_at, Vec2::new(width, height));
+                let surface = pick::unproject(drawn.view_projection, ndc, f32::from_bits(depth))?;
+                Some(PickHit {
+                    node,
+                    index,
+                    surface,
+                    offset_px,
+                    point: None,
+                })
+            });
+            if let Some((reading, submitted)) = hit
+                .as_ref()
+                .and_then(|hit| self.read_point_values(resources, hit))
+            {
+                picking.reading = Some(reading);
+                picking.submitted = Some(submitted);
+            }
+            picking.answer = Some(PointPick {
+                pixel: drawn.pixel,
+                hit,
+            });
+        }
+    }
+
+    /// Copies the values of the point `hit` from its node's buffers to the
+    /// values read-back buffer, and asks for it to be mapped; `None` if its
+    /// node has gone. Also gives the submission the copy went in.
+    fn read_point_values(
+        &self,
+        resources: &PickResources,
+        hit: &PickHit,
+    ) -> Option<(PickReading, wgpu::SubmissionIndex)> {
+        let node = self
+            .nodes
+            .get(&hit.node)
+            .filter(|node| hit.index < node.count)?;
+        let index = u64::from(hit.index);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pick_values_encoder"),
+            });
+        let target = &resources.values_readback;
+        let mut copy = |source: &wgpu::Buffer, size: u64, to: u64| {
+            encoder.copy_buffer_to_buffer(source, index * size, target, to, size);
+        };
+        copy(&node.positions, 12, 0);
+        if let Some(colors) = &node.colors {
+            copy(colors, 8, 16);
+        }
+        copy(&node.classes, 4, 24);
+        if let Some(scalar) = &node.scalar {
+            copy(&scalar.values, 4, 28);
+        }
+        for (i, kind) in HeightKind::ALL.into_iter().enumerate() {
+            if let Some(heights) = &node.heights[kind] {
+                copy(heights, 4, 32 + 4 * i as u64);
+            }
+        }
+        let submitted = self.queue.submit([encoder.finish()]);
+        map_when_done(target, &resources.values_mapped);
+        let reading = PickReading {
+            node: hit.node,
+            index: hit.index,
+            has_color: node.colors.is_some(),
+            scalar: node
+                .scalar
+                .as_ref()
+                .map(|scalar| (scalar.dimension.clone(), scalar.offset)),
+            has_height: PerHeight::from_fn(|kind| node.heights[kind].is_some()),
+        };
+        Some((reading, submitted))
+    }
+
+    /// Waits for the GPU to finish the pick on its way back, values and
+    /// all, and takes it in: for tests, which have no frame loop.
+    #[cfg(test)]
+    pub fn finish_picking(&self, viewport: &mut Viewport) {
+        // At most three read-backs: an earlier pick's values, which point
+        // this one is, then its values.
+        for _ in 0..3 {
+            if !viewport.is_picking() {
+                return;
+            }
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            self.read_pick(&mut viewport.picking);
+        }
     }
 
     /// Takes in the answers to the last probes, if the GPU has finished
@@ -2166,16 +2726,17 @@ impl PointRenderer {
         let stride = self.node_stride as usize;
         let mut bytes = vec![0; drawable.len() * stride];
         let mut filtered = Vec::with_capacity(drawable.len());
-        for ((id, node), slot) in drawable
+        for (index, ((id, node), slot)) in drawable
             .iter()
             .zip(&drawn)
             .zip(bytes.chunks_exact_mut(stride))
+            .enumerate()
         {
             let color = style.color[id.cloud];
             let buffer = &self.nodes[id];
             let filters = FilterUniforms::of(buffer.filter_columns(), &style.filters);
             filtered.push(filters.count > 0);
-            let uniforms = NodeUniforms::new(
+            let mut uniforms = NodeUniforms::new(
                 &self.octree_shapes[id.cloud],
                 &node.key,
                 node.spacing,
@@ -2184,6 +2745,8 @@ impl PointRenderer {
                 ScalarUniforms::of(buffer, color, style.dimension.as_ref()),
                 filters,
             );
+            // Its place in `drawable`, which the pick pass is given too.
+            uniforms.pick_id = index as u32 + 1;
             slot[..size_of::<NodeUniforms>()].copy_from_slice(bytemuck::bytes_of(&uniforms));
         }
         if !bytes.is_empty() {
@@ -2192,19 +2755,14 @@ impl PointRenderer {
         filtered
     }
 
-    fn write_uniforms(
-        &self,
-        viewport: &Viewport,
-        size: [u32; 2],
-        camera: &OrbitCamera,
-        style: &PointStyle,
-    ) {
+    /// The point passes' uniforms for a view of `size` pixels.
+    fn point_uniforms(&self, size: [u32; 2], camera: &OrbitCamera, style: &PointStyle) -> Uniforms {
         let aspect = size[0] as f32 / size[1] as f32;
         let (clip_planes, clip_circle) = clip_uniforms(style.clip);
         let adaptive = style
             .adaptive
             .map_or([0.0; 4], |size| [size.fill, size.min_px, size.max_px, 1.0]);
-        let uniforms = Uniforms {
+        Uniforms {
             view_proj: camera.view_projection(aspect).to_cols_array_2d(),
             viewport_size: [size[0] as f32, size[1] as f32],
             point_size: style.size_px,
@@ -2217,7 +2775,17 @@ impl PointRenderer {
             clip_planes,
             clip_circle,
             class_colors: style.classes.apply(&self.class_colors),
-        };
+        }
+    }
+
+    fn write_uniforms(
+        &self,
+        viewport: &Viewport,
+        size: [u32; 2],
+        camera: &OrbitCamera,
+        style: &PointStyle,
+    ) {
+        let uniforms = self.point_uniforms(size, camera, style);
         let queue = &self.queue;
         queue.write_buffer(&viewport.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -2420,6 +2988,83 @@ fn probes_signature(probes: &[DepthProbe], drawable: &[NodeId], style: &PointSty
     hasher.finish()
 }
 
+/// Tells one pick from another: the pixel, the view, the nodes drawn and
+/// how (which may have changed with a node reloaded with filter values),
+/// and everything in the style that changes which points are drawn or how
+/// big. The same pick isn't drawn again for a still view.
+fn pick_signature(
+    pixel: [u32; 2],
+    size: [u32; 2],
+    view_projection: Mat4,
+    draws: &[NodeDraw],
+    style: &PointStyle,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (pixel, size).hash(&mut hasher);
+    for value in view_projection.to_cols_array() {
+        value.to_bits().hash(&mut hasher);
+    }
+    for draw in draws {
+        (draw.id, draw.filtered).hash(&mut hasher);
+    }
+    (style.height.a, style.height.b, style.classes).hash(&mut hasher);
+    for color in [style.color.a, style.color.b] {
+        std::mem::discriminant(&color).hash(&mut hasher);
+    }
+    style.difference.is_some().hash(&mut hasher);
+    style.size_px.to_bits().hash(&mut hasher);
+    if let Some(adaptive) = style.adaptive {
+        [
+            adaptive.fill,
+            adaptive.min_px,
+            adaptive.max_px,
+            adaptive.target_spacing_px,
+        ]
+        .map(f32::to_bits)
+        .hash(&mut hasher);
+    }
+    format!("{:?}", style.clip).hash(&mut hasher);
+    for filter in &style.filters {
+        (&filter.dimension, filter.comparison, filter.value.to_bits()).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Maps `buffer` for reading once the GPU is done with what was submitted,
+/// setting `mapped` then.
+fn map_when_done(buffer: &wgpu::Buffer, mapped: &Arc<AtomicBool>) {
+    let mapped = mapped.clone();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            if result.is_ok() {
+                mapped.store(true, Ordering::Release);
+            }
+        });
+}
+
+/// A point's values from the bytes `read_point_values` copied back
+/// ([`PICKED_POINT_BYTES`] of them).
+fn picked_point(reading: &PickReading, bytes: &[u8]) -> PickedPoint {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    let float = |at: usize| f32::from_bits(word(at));
+    let half = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().expect("2 bytes"));
+    PickedPoint {
+        position: Vec3::new(float(0), float(4), float(8)),
+        // Classes are stored widened to u32; LAS classes fit in a byte.
+        class: word(24).min(255) as u8,
+        color: reading.has_color.then(|| [half(16), half(18), half(20)]),
+        scalar: reading
+            .scalar
+            .clone()
+            .map(|(dimension, offset)| (dimension, offset + f64::from(float(28)))),
+        extra_heights: PerHeight::from_fn(|kind| {
+            let at = 32 + 4 * HeightKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
+            reading.has_height[kind].then(|| float(at))
+        }),
+    }
+}
+
 /// A node to draw in a point pass.
 #[derive(Clone, Copy, Debug)]
 struct NodeDraw {
@@ -2580,6 +3225,16 @@ struct PipelineConfig<'a> {
 }
 
 fn create_pipeline(device: &wgpu::Device, config: PipelineConfig<'_>) -> wgpu::RenderPipeline {
+    create_pipeline_into(device, config, "fs_main", COLOR_FORMAT)
+}
+
+/// A pipeline whose fragment entry point `fragment` draws into `format`.
+fn create_pipeline_into(
+    device: &wgpu::Device,
+    config: PipelineConfig<'_>,
+    fragment: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(config.label),
         layout: Some(config.layout),
@@ -2603,9 +3258,9 @@ fn create_pipeline(device: &wgpu::Device, config: PipelineConfig<'_>) -> wgpu::R
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: config.shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(fragment),
             targets: &[Some(wgpu::ColorTargetState {
-                format: COLOR_FORMAT,
+                format,
                 blend: config.blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
