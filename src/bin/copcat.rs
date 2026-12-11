@@ -26,17 +26,23 @@ enum Commands {
     /// or an empty window to open one from.
     ///
     /// The first cloud is shown; the others are opened beside it, to switch
-    /// to from the Layers section or with Ctrl+Tab.
+    /// to from the Layers section or with Ctrl+Tab. GeoTIFFs and COGs (.tif
+    /// or .tiff) among them open as rasters, drawn with the clouds.
     Open {
         sources: Vec<String>,
         /// Another COPC file path or URL to compare with the first, in the
         /// same coordinates.
         #[arg(long, value_name = "SOURCE", requires = "sources")]
         compare: Option<String>,
+        /// A GeoTIFF or COG (.tif or .tiff) path or URL to draw with the
+        /// clouds, as `copcat render --raster` does. Repeat it for more.
+        #[arg(long, value_name = "SOURCE")]
+        raster: Vec<String>,
         #[command(flatten)]
         heights: copcat::HeightSettings,
     },
-    /// Render a view of a COPC point cloud to a PNG, without opening a window.
+    /// Render a view of a COPC point cloud (and rasters) to a PNG, without
+    /// opening a window.
     ///
     /// The viewer's Save image section has a Copy as command button that
     /// writes this command for the view on screen.
@@ -71,8 +77,13 @@ fn main() -> ExitCode {
         Some(Commands::Open {
             sources,
             compare,
+            raster,
             heights,
-        }) => open(&sources, compare.as_deref(), &heights),
+        }) => {
+            // The viewer opens sources ending .tif or .tiff as rasters.
+            let sources = [sources, raster].concat();
+            open(&sources, compare.as_deref(), &heights)
+        }
         Some(Commands::Render(args)) => copcat::render(&args),
         Some(Commands::Update) => update(),
         Some(Commands::Integrate { remove }) => integrate(remove),

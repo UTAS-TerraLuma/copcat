@@ -2,10 +2,11 @@
 //! which two are compared), and the coordinate frame they share; and
 //! opening, switching between, comparing and closing them.
 //!
-//! So far every layer is a point cloud ([`LayerKind::Cloud`]). The list is
-//! of layers with a kind, so other kinds (rasters, say) can join it later
-//! without every caller assuming clouds: callers that want clouds ask for
-//! them ([`Layer::cloud`], [`open_sessions`]).
+//! A layer is a point cloud ([`LayerKind::Cloud`]) or a raster
+//! ([`LayerKind::Raster`], see [`super::rasters`]). Callers that want
+//! clouds ask for them ([`Layer::cloud`], [`open_sessions`]); rasters are
+//! never the cloud shown or compared, and are drawn, in the list's order,
+//! with whichever clouds are.
 //!
 //! # Showing one, or comparing two
 //!
@@ -48,6 +49,7 @@ use crate::loader::{Event, Loader};
 
 use super::clouds::{Clouds, CloudsMut};
 use super::palette::{ItemAction, ListProvider, PaletteItem};
+use super::rasters::{OpenRaster, RasterLayer, RasterState, is_raster_source};
 use super::session::Session;
 use super::toasts::Severity;
 use super::{Command, Mode, ViewerApp};
@@ -66,6 +68,8 @@ pub(crate) struct Layer {
 /// What a layer is.
 pub(crate) enum LayerKind {
     Cloud(CloudLayer),
+    /// A GeoTIFF or COG drawn with the clouds: see [`super::rasters`].
+    Raster(RasterLayer),
 }
 
 impl Layer {
@@ -73,12 +77,41 @@ impl Layer {
     pub(crate) fn cloud(&self) -> Option<&CloudLayer> {
         match &self.kind {
             LayerKind::Cloud(cloud) => Some(cloud),
+            LayerKind::Raster(_) => None,
         }
     }
 
     fn cloud_mut(&mut self) -> Option<&mut CloudLayer> {
         match &mut self.kind {
             LayerKind::Cloud(cloud) => Some(cloud),
+            LayerKind::Raster(_) => None,
+        }
+    }
+
+    /// The raster, if this layer is one.
+    pub(crate) fn raster(&self) -> Option<&RasterLayer> {
+        match &self.kind {
+            LayerKind::Raster(raster) => Some(raster),
+            LayerKind::Cloud(_) => None,
+        }
+    }
+
+    pub(crate) fn raster_mut(&mut self) -> Option<&mut RasterLayer> {
+        match &mut self.kind {
+            LayerKind::Raster(raster) => Some(raster),
+            LayerKind::Cloud(_) => None,
+        }
+    }
+
+    /// The open raster, if this layer is one and it's open.
+    pub(crate) fn open_raster(&self) -> Option<&OpenRaster> {
+        self.raster()?.open()
+    }
+
+    pub(crate) fn open_raster_mut(&mut self) -> Option<&mut OpenRaster> {
+        match &mut self.raster_mut()?.state {
+            RasterState::Open(open) => Some(open),
+            _ => None,
         }
     }
 
@@ -239,6 +272,68 @@ impl Layers {
         self.sessions().count()
     }
 
+    /// Every layer, in the Layers section's order.
+    pub(crate) fn list(&self) -> &[Layer] {
+        &self.list
+    }
+
+    /// Every layer, to change.
+    pub(crate) fn list_mut(&mut self) -> &mut [Layer] {
+        &mut self.list
+    }
+
+    /// The origin every layer is drawn relative to, once there is one.
+    pub(crate) fn frame(&self) -> Option<[f64; 3]> {
+        self.frame
+    }
+
+    /// Sets the frame's origin, for rasters with no cloud: see
+    /// [`super::rasters`].
+    pub(crate) fn set_frame(&mut self, origin: [f64; 3]) {
+        self.frame = Some(origin);
+    }
+
+    /// Whether a cloud is open, opening or waiting to: it sets the frame,
+    /// if none is set.
+    pub(crate) fn any_cloud_coming(&self) -> bool {
+        self.iter()
+            .filter_map(Layer::cloud)
+            .any(|cloud| !matches!(cloud.state, CloudState::Failed { .. }))
+    }
+
+    pub(crate) fn raster_mut(&mut self, id: LayerId) -> Option<&mut RasterLayer> {
+        self.get_mut(id)?.raster_mut()
+    }
+
+    /// The raster layer opened from `source`, if any.
+    pub(crate) fn raster_from_mut(&mut self, source: &str) -> Option<&mut RasterLayer> {
+        self.list
+            .iter_mut()
+            .filter_map(Layer::raster_mut)
+            .find(|raster| raster.source == source)
+    }
+
+    /// Every raster layer, to change.
+    pub(crate) fn rasters_mut(&mut self) -> impl Iterator<Item = &mut RasterLayer> {
+        self.list.iter_mut().filter_map(Layer::raster_mut)
+    }
+
+    /// Whether any layer is a raster.
+    pub(crate) fn has_rasters(&self) -> bool {
+        self.iter().any(|layer| layer.raster().is_some())
+    }
+
+    /// Adds a raster layer, after the others: drawn over them.
+    pub(crate) fn add_raster(&mut self, raster: RasterLayer) -> LayerId {
+        let id = LayerId(self.next_id);
+        self.next_id += 1;
+        self.list.push(Layer {
+            id,
+            kind: LayerKind::Raster(raster),
+        });
+        id
+    }
+
     /// Whether any cloud is still being opened (or waiting to be).
     pub(crate) fn any_opening(&self) -> bool {
         self.iter()
@@ -303,12 +398,12 @@ impl Layers {
         Some(open[next]).filter(|&id| Some(id) != self.current)
     }
 
-    /// The layer to show in place of the one at `index`, just removed: the
-    /// next open one, else the one before, else any.
+    /// The cloud to show in place of the one at `index`, just removed: the
+    /// next open one, else the one before, else any cloud.
     fn neighbour(&self, index: usize) -> Option<LayerId> {
         let after = self.list[index.min(self.list.len())..].iter();
         let before = self.list[..index.min(self.list.len())].iter().rev();
-        let mut candidates = after.chain(before);
+        let mut candidates = after.chain(before).filter(|layer| layer.cloud().is_some());
         let open = candidates.clone().find(|layer| layer.session().is_some());
         open.or_else(|| candidates.next()).map(|layer| layer.id)
     }
@@ -367,6 +462,10 @@ impl ViewerApp {
     /// Opens `source` beside the clouds open, and shows it once it's open.
     /// If it's open already, shows it now; if it failed, tries again.
     pub(super) fn open_source(&mut self, source: String) {
+        if is_raster_source(&source) {
+            self.open_raster(source);
+            return;
+        }
         self.palette.remember(&source);
         if let Some(id) = self.layers.find_source(&source, None) {
             self.show_or_retry(id);
@@ -385,6 +484,10 @@ impl ViewerApp {
     /// command line's second and later clouds.
     pub(super) fn open_in_background(&mut self, sources: impl IntoIterator<Item = String>) {
         for source in sources {
+            if is_raster_source(&source) {
+                self.open_raster(source);
+                continue;
+            }
             self.palette.remember(&source);
             if self.layers.find_source(&source, None).is_none() {
                 self.layers.add_cloud(source, self.heights.clone(), false);
@@ -566,6 +669,7 @@ impl ViewerApp {
         };
         self.layers.list.remove(index);
         self.renderer.clear_cloud(id);
+        self.renderer.clear_raster(id);
         let was_current = self.layers.current == Some(id);
         let partner = self.layers.compare;
         if partner == Some(id) {
@@ -769,13 +873,18 @@ impl ViewerApp {
         let origin = session.info.origin;
         let bounds = session.octree.bounds();
         let shape = session.octree.shape();
-        self.layers.frame.get_or_insert(origin);
+        let centre = session.info.octree_centre;
+        let frame = *self.layers.frame.get_or_insert(origin);
         self.renderer.set_octree_shape(id, shape);
         let show = self
             .layers
             .cloud(id)
             .is_some_and(|cloud| cloud.show_on_open);
-        if self.layers.current() == Some(id) {
+        if self.layers.current() == Some(id) && distance(centre, frame) > REFRAME_DISTANCE {
+            // Opened in a frame a raster set, far from it: framed once it
+            // has opened again in its own.
+            self.move_frame(centre);
+        } else if self.layers.current() == Some(id) {
             // Shown while it opened, with nothing to keep the camera on.
             self.camera.frame_bounds(bounds.0, bounds.1);
         } else if show {

@@ -6,8 +6,10 @@
 //!   shortcuts, and the [`Keymap`](commands::Keymap).
 //! - [`settings`]: what the user can tweak, as plain data.
 //! - [`session`]: an open cloud, its loader and per-frame LOD.
-//! - [`layers`]: the open layers (clouds), which is shown or which two are
-//!   compared, and opening, switching and closing them.
+//! - [`layers`]: the open layers (clouds and rasters), which cloud is shown
+//!   or which two are compared, and opening, switching and closing them.
+//! - [`rasters`]: raster layers, their tiles streaming in, and the view of
+//!   rasters with no cloud.
 //! - [`clouds`]: the clouds drawn (the one shown, or the two compared),
 //!   together.
 //! - [`scene`]: drawing the 3D views, Explore mode's included.
@@ -41,6 +43,7 @@ mod layers;
 mod open_ui;
 mod palette;
 mod panels;
+mod rasters;
 mod scene;
 mod session;
 mod settings;
@@ -79,7 +82,7 @@ use layers::{CloudState, Layers};
 use palette::{Palette, PaletteMode};
 use panels::{
     CloudFacts, FILTERS_HINT, Fold, HeightsAction, LayersView, cloud_summary, diagnostics_ui,
-    filters_ui, folding_section, heights_ui, layers_ui, prop_control, rendering_ui,
+    filters_ui, folding_section, heights_ui, layers_ui, prop_control, raster_rows_ui, rendering_ui,
     save_defaults_button, section, spinner, status_bar, view_ui,
 };
 use scene::{Scene, Viewports, explore_view};
@@ -222,9 +225,16 @@ impl ViewerApp {
             dimension: DimensionState::default(),
         };
         app.load_user_config(&cc.egui_ctx);
-        let mut sources = sources
+        // Rasters are drawn with whichever cloud is shown: the first cloud,
+        // wherever the rasters are in the list.
+        let (rasters, clouds): (Vec<String>, Vec<String>) = sources
             .iter()
-            .filter_map(|source| open_ui::clean_source(source));
+            .filter_map(|source| open_ui::clean_source(source))
+            .partition(|source| rasters::is_raster_source(source));
+        for raster in rasters {
+            app.open_raster(raster);
+        }
+        let mut sources = clouds.into_iter();
         if let Some(first) = sources.next() {
             app.open_source(first);
             app.open_in_background(sources);
@@ -243,6 +253,7 @@ impl ViewerApp {
     /// Applies whatever the loader threads have sent since the last frame.
     fn poll_loader(&mut self, ctx: &egui::Context) {
         self.poll_layers(ctx);
+        self.poll_rasters(ctx);
         // The shown heights' range grows as nodes arrive.
         if let Some(clouds) = self.clouds() {
             let (min, max) = clouds.bounds();
@@ -356,6 +367,7 @@ impl ViewerApp {
                 is_open && several
             }
             Command::CloseLayer(id) => self.layers.get(*id).is_some(),
+            Command::ToggleRasters => self.layers.has_rasters(),
             Command::CloseCurrentLayer => self.layers.current().is_some(),
             Command::ComparePair(pair) => {
                 pair.a != pair.b
@@ -369,12 +381,12 @@ impl ViewerApp {
             Command::SetMode(Mode::Subcloud) => is_open && self.subcloud.is_some(),
             Command::CancelSubcloudTool => self.tool.is_active(),
             Command::CloseSubcloud => self.subcloud.is_some(),
-            Command::SetMode(Mode::Explore)
-            | Command::SubcloudTool(_)
-            | Command::SetView(_)
+            Command::SetMode(Mode::Explore) | Command::SubcloudTool(_) => is_open,
+            // Rasters alone are seen in a 3D view too.
+            Command::SetView(_)
             | Command::SetProjection(_)
             | Command::ToggleProjection
-            | Command::ResetView => is_open,
+            | Command::ResetView => is_open || self.rasters_alone(),
             Command::RetryFailedNodes => self
                 .layers
                 .sessions()
@@ -423,6 +435,7 @@ impl ViewerApp {
             Command::PreviousLayer => self.step_layer(-1),
             Command::PickLayer => self.pick_layer(),
             Command::CloseLayer(id) => self.close_layer(id),
+            Command::ToggleRasters => self.toggle_rasters(),
             Command::CloseCurrentLayer => {
                 if let Some(id) = self.layers.current() {
                     self.close_layer(id);
@@ -511,19 +524,29 @@ impl ViewerApp {
                 subcloud_mode.reframe = Some(Reframe::Aim);
             }
             (_, _, Some((min, max))) => self.camera.frame_bounds(min, max),
-            _ => {}
+            _ => self.look_down_at_rasters(),
         }
+    }
+
+    /// Whether the 3D view shows rasters with no cloud: none is shown or
+    /// opening, and a raster has set the frame.
+    fn rasters_alone(&self) -> bool {
+        self.layers.current().is_none()
+            && self.layers.has_rasters()
+            && self.layers.frame().is_some()
     }
 
     /// The cloud's settings, docked on the right like an inspector.
     fn settings_panel(&mut self, ui: &mut egui::Ui) -> Option<HeightsAction> {
         let can_copy = self.can_run(&Command::CopyCommandLine);
+        let mut raster_rows = self.raster_rows();
         let clouds = self.layers.clouds()?;
         let session = clouds.a;
         let applied_heights = &self.layers.current_cloud()?.heights;
         // The Layers section shows once a second cloud is opened, so the
         // panel is just as it was for one cloud.
         let layers_view = (self.layers.len() > 1).then(|| LayersView {
+            // The clouds'; the rasters' follow them.
             rows: self.layers.rows(),
             comparing: self.layers.compared().is_some(),
             visible: self.layers.visible,
@@ -566,6 +589,7 @@ impl ViewerApp {
                             let layers = Fold::new("layers", "Layers").default_open(true);
                             folding_section(ui, theme, layers, |ui| {
                                 layers_ui(ui, theme, layers_view, commands);
+                                raster_rows_ui(ui, theme, &mut raster_rows, commands);
                             });
                         }
                         let cloud = CloudFacts::of(clouds, dimension);
@@ -620,6 +644,7 @@ impl ViewerApp {
                         controls_help(ui, theme, in_subcloud);
                     });
             });
+        self.apply_raster_rows(raster_rows);
         heights_action
     }
 }
@@ -695,7 +720,14 @@ impl eframe::App for ViewerApp {
             _ => None,
         };
 
-        let heights_action = self.settings_panel(ui);
+        let heights_action = if self.layers.clouds().is_some() {
+            self.settings_panel(ui)
+        } else {
+            if self.layers.has_rasters() {
+                self.rasters_panel(ui);
+            }
+            None
+        };
         // Under the 3D view only, between the side panels.
         self.survey.panel_height = survey_panel(
             ui,
@@ -717,7 +749,9 @@ impl eframe::App for ViewerApp {
         // between panels; the text states are padded.
         let shown = Shown::of(&self.layers);
         let frame = match shown {
-            Shown::View => egui::Frame::NONE.outer_margin(self.theme.panel_outer_margin()),
+            Shown::View | Shown::Rasters(_) => {
+                egui::Frame::NONE.outer_margin(self.theme.panel_outer_margin())
+            }
             _ => self.theme.panel_frame().fill(self.theme.colors.viewport),
         };
         let central = egui::CentralPanel::default()
@@ -760,6 +794,17 @@ impl eframe::App for ViewerApp {
                             );
                         }
                     }
+                }
+                Shown::Rasters(origin) => {
+                    let scene = rasters::RasterScene {
+                        renderer: &mut self.renderer,
+                        viewport: &mut self.viewports.main,
+                        layers: self.layers.list_mut(),
+                        origin: *origin,
+                        settings: &self.settings.view,
+                        theme: &self.theme,
+                    };
+                    rasters::raster_view(ui, scene, &mut self.camera);
                 }
                 Shown::Failed {
                     source,
@@ -880,6 +925,9 @@ enum Shown {
     Opening(String),
     /// The 3D view of the clouds drawn.
     View,
+    /// The 3D view of raster layers with no cloud, in the frame at this
+    /// origin.
+    Rasters([f64; 3]),
     Failed {
         source: String,
         error: String,
@@ -890,7 +938,10 @@ enum Shown {
 impl Shown {
     fn of(layers: &Layers) -> Self {
         let Some(cloud) = layers.current_cloud() else {
-            return Self::Nothing;
+            return match layers.frame() {
+                Some(origin) if layers.has_rasters() => Self::Rasters(origin),
+                _ => Self::Nothing,
+            };
         };
         match &cloud.state {
             CloudState::Waiting | CloudState::Opening(_) => Self::Opening(cloud.source.clone()),

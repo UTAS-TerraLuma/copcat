@@ -1,6 +1,6 @@
 //! The Layers section: every open cloud, which one is shown, or which two
 //! are compared (each shown or hidden), and those still opening or that
-//! failed to.
+//! failed to; then every raster, each shown or hidden, and how it's drawn.
 
 use eframe::egui;
 
@@ -9,7 +9,9 @@ use crate::format::{file_name, format_count};
 use crate::theme::Theme;
 
 use super::status::spinner;
+use super::widgets::{NumberField, prop_control, prop_row};
 use crate::app::commands::Command;
+use crate::app::rasters::RasterOptions;
 use crate::app::tool_strip::{Icon, icon_button};
 
 /// What the Layers section lists.
@@ -187,6 +189,122 @@ fn compared_row(
     }
     ui.add(egui::Label::new(name).truncate())
         .on_hover_text(row.source);
+}
+
+/// One raster layer, as the Layers section shows it and changes it.
+pub(crate) struct RasterRow {
+    pub(crate) id: LayerId,
+    /// The path or URL it was opened from.
+    pub(crate) source: String,
+    pub(crate) status: RasterStatus,
+    /// How it's drawn: the row's controls change these.
+    pub(crate) options: RasterOptions,
+    /// The height it's drawn flat at unless given one, in the file's
+    /// coordinates.
+    pub(crate) default_height: f64,
+}
+
+/// Where a raster layer is up to.
+pub(crate) enum RasterStatus {
+    Opening,
+    Open {
+        /// Heights (a DSM, say), rather than an image.
+        heights: bool,
+    },
+    Failed(String),
+}
+
+/// One row per raster, after the clouds': a checkbox showing or hiding it
+/// with its file name (the full source on hover) and an X that closes it,
+/// and under a shown one, its opacity, whether heights are drawn flat, and
+/// the height it's drawn flat at. Later rasters are drawn over earlier
+/// ones. Closing pushes [`Command::CloseLayer`] to `commands`; the rest
+/// changes `rows`.
+pub(crate) fn raster_rows_ui(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    rows: &mut [RasterRow],
+    commands: &mut Vec<Command>,
+) {
+    for row in rows {
+        ui.push_id(("raster", row.id.0), |ui| {
+            raster_row(ui, theme, row, commands)
+        });
+    }
+}
+
+fn raster_row(ui: &mut egui::Ui, theme: &Theme, row: &mut RasterRow, commands: &mut Vec<Command>) {
+    let name = file_name(&row.source).to_owned();
+    ui.horizontal(|ui| {
+        right_to_left(ui, |ui| {
+            close_button(ui, theme, row.id, &name, commands);
+            rest_left_to_right(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                match row.status {
+                    RasterStatus::Opening => {
+                        spinner(ui, theme, theme.fonts.body_size);
+                        ui.add(egui::Label::new(format!("Opening {name}")).truncate())
+                            .on_hover_text(&row.source);
+                    }
+                    RasterStatus::Failed(_) => {
+                        ui.add(egui::Label::new(format!("Failed to open {name}")).truncate())
+                            .on_hover_text(&row.source);
+                    }
+                    RasterStatus::Open { .. } => {
+                        ui.checkbox(&mut row.options.shown, name.as_str())
+                            .on_hover_text(&row.source);
+                    }
+                }
+            });
+        });
+    });
+    match &row.status {
+        RasterStatus::Failed(error) => {
+            ui.add(egui::Label::new(egui::RichText::new(error).color(theme.colors.error)).wrap());
+        }
+        RasterStatus::Open { heights } if row.options.shown => {
+            let options = &mut row.options;
+            prop_row(ui, "Opacity", |ui| {
+                ui.add(
+                    NumberField::new(&mut options.opacity, 0.0..=1.0, "Opacity")
+                        .step(0.1)
+                        .precision(0.01),
+                )
+            });
+            if *heights {
+                prop_control(ui, "draw_flat", |ui| {
+                    ui.checkbox(&mut options.draw_flat, "Draw flat")
+                        .on_hover_text(
+                            "Draw the heights flat, coloured by height, rather than as a surface \
+                         at them",
+                        );
+                });
+            }
+            if !*heights || options.draw_flat {
+                let mut set = options.height.is_some();
+                prop_control(ui, "set_height", |ui| {
+                    ui.checkbox(&mut set, "Set height").on_hover_text(
+                        "Draw it flat at a height of your choosing, rather than just below \
+                         the cloud shown",
+                    );
+                });
+                let mut height = options.height.unwrap_or(row.default_height);
+                if set {
+                    let around = height - 100.0..=height + 100.0;
+                    prop_row(ui, "Height (m)", |ui| {
+                        ui.add(
+                            NumberField::new(&mut height, -1e7..=1e7, "Height (m)")
+                                .drag_range(around)
+                                .step(1.0)
+                                .precision(0.01),
+                        )
+                    });
+                }
+                options.height = set.then_some(height);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A small text button showing `text`, named `label` for screen readers and

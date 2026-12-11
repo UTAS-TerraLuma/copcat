@@ -6,6 +6,8 @@
 //!    only where no point was drawn and writing no depth, so the passes
 //!    after it see the points alone,
 //! 3. eye-dome lighting, which reads that depth and darkens the colour,
+//!    then, if any raster layer is drawn, the rasters (see
+//!    [`crate::raster_render`]) and the grid moved after them, over them,
 //! 4. survey point markers that the clouds may hide, depth-tested against
 //!    the points of every cloud drawn but not shaded by EDL; then the depth under each is read into
 //!    a small texture of its own, and back to the CPU a frame or so later
@@ -47,6 +49,9 @@ use crate::grid::{self, GridStyle};
 use crate::heights::{HeightKind, PerHeight};
 use crate::loader::NodeData;
 use crate::lod;
+use crate::raster_render::{RasterLayerDraw, RasterRenderer, RasterViewport, RasterWants};
+use crate::raster_stream::TileData;
+use crate::raster_tiles::TileKey;
 use crate::subcloud::Footprint;
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -694,6 +699,8 @@ pub struct PointRenderer {
     class_colors: [[f32; 4]; 256],
     /// Counts `render` calls, to find the least recently drawn nodes.
     frame: u64,
+    /// Raster layers' tiles, and what draws them: see [`raster_render`].
+    rasters: RasterRenderer,
 }
 
 /// One image to draw into, with its own uniforms and textures. Each view on
@@ -725,6 +732,9 @@ pub struct Viewport {
     markers: Vec<MarkerDisc>,
     marker_buffer: Option<GrowingBuffer>,
     probes: Probes,
+    /// The raster tiles its next draw draws; see
+    /// [`PointRenderer::prepare_rasters`].
+    rasters: RasterViewport,
 }
 
 /// The depth read back under markers, to tell which the cloud hides.
@@ -1265,6 +1275,13 @@ impl PointRenderer {
             cache: None,
         });
 
+        let rasters = RasterRenderer::new(
+            device,
+            &queue,
+            &depth_read_bind_group_layout,
+            COLOR_FORMAT,
+            DEPTH_FORMAT,
+        );
         Self {
             device: device.clone(),
             queue,
@@ -1291,6 +1308,7 @@ impl PointRenderer {
             z_range: [0.0, 1.0],
             class_colors: classification::palette(),
             frame: 0,
+            rasters,
         }
     }
 
@@ -1337,6 +1355,7 @@ impl PointRenderer {
             markers: Vec::new(),
             marker_buffer: None,
             probes: Probes::default(),
+            rasters: self.rasters.create_viewport(),
         }
     }
 
@@ -1374,6 +1393,38 @@ impl PointRenderer {
 
     pub fn set_z_range(&mut self, z_range: [f32; 2]) {
         self.z_range = z_range;
+    }
+
+    /// Chooses the raster tiles `viewport`'s next draw draws `layers` with,
+    /// seen by `camera` at `size` pixels and clipped to `clip`, and returns
+    /// those still to load. An empty list draws none, as a view always has.
+    pub fn prepare_rasters(
+        &mut self,
+        viewport: &mut Viewport,
+        layers: &[RasterLayerDraw<'_>],
+        camera: &OrbitCamera,
+        size: [u32; 2],
+        clip: Option<Footprint>,
+    ) -> RasterWants {
+        let size = [size[0].max(1), size[1].max(1)];
+        self.rasters
+            .prepare(&mut viewport.rasters, layers, camera, size, clip)
+    }
+
+    /// Uploads tile `key` of raster layer `layer`.
+    pub fn insert_raster_tile(&mut self, layer: LayerId, key: TileKey, tile: &TileData) {
+        self.rasters.insert_tile(layer, key, tile);
+    }
+
+    /// Drops raster layer `layer`'s tiles, for closing it.
+    pub fn clear_raster(&mut self, layer: LayerId) {
+        self.rasters.clear_layer(layer);
+    }
+
+    /// The lowest and highest height in raster layer `layer`'s loaded
+    /// tiles, if it's heights and any have loaded.
+    pub fn raster_height_range(&self, layer: LayerId) -> Option<(f32, f32)> {
+        self.rasters.height_range(layer)
     }
 
     /// The octree of `cloud`, which adaptive point sizes are worked out
@@ -1731,29 +1782,10 @@ impl PointRenderer {
         // After the points (or the difference pass, which writes their
         // depth), so it can draw only where none is, and before eye-dome
         // lighting, which then outlines the points over it as over the
-        // background.
-        let grid = style
-            .grid
-            .as_ref()
-            .and_then(|grid| grid::uniforms(camera, size, grid));
-        if let Some(uniforms) = grid {
-            self.queue.write_buffer(
-                &viewport.grid_uniform_buffer,
-                0,
-                bytemuck::bytes_of(&uniforms),
-            );
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("grid_pass"),
-                color_attachments: &[Some(color_attachment(&target.color, wgpu::LoadOp::Load))],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.grid_pipeline);
-            pass.set_bind_group(0, &viewport.grid_bind_group, &[]);
-            pass.set_bind_group(1, &target.depth_read_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        // background. With rasters, after them instead, over them.
+        let rasters = viewport.rasters.has_draws();
+        if !rasters {
+            self.grid_pass(&mut encoder, viewport, &target, camera, size, style);
         }
 
         if style.edl.is_some() {
@@ -1768,6 +1800,22 @@ impl PointRenderer {
             pass.set_pipeline(&self.edl_pipeline);
             pass.set_bind_group(0, &target.edl_bind_group, &[]);
             pass.draw(0..3, 0..1);
+        }
+
+        // After eye-dome lighting, which so neither shades them nor sees
+        // them, as they leave the points' depth alone.
+        if rasters {
+            self.rasters.pass(
+                &mut encoder,
+                &mut viewport.rasters,
+                &target.color,
+                &target.depth_read_bind_group,
+                size,
+                camera,
+                self.z_range,
+                clip_uniforms(style.clip),
+            );
+            self.grid_pass(&mut encoder, viewport, &target, camera, size, style);
         }
 
         if let Some(marker_buffer) = viewport
@@ -1829,6 +1877,43 @@ impl PointRenderer {
                 });
         }
         viewport.target = Some(target);
+    }
+
+    /// Draws the grid where no point is, if `style` has one and the view is
+    /// orthographic.
+    fn grid_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        viewport: &Viewport,
+        target: &RenderTarget,
+        camera: &OrbitCamera,
+        size: [u32; 2],
+        style: &PointStyle,
+    ) {
+        let grid = style
+            .grid
+            .as_ref()
+            .and_then(|grid| grid::uniforms(camera, size, grid));
+        let Some(uniforms) = grid else {
+            return;
+        };
+        self.queue.write_buffer(
+            &viewport.grid_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("grid_pass"),
+            color_attachments: &[Some(color_attachment(&target.color, wgpu::LoadOp::Load))],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.grid_pipeline);
+        pass.set_bind_group(0, &viewport.grid_bind_group, &[]);
+        pass.set_bind_group(1, &target.depth_read_bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Takes in the answers to the last probes, if the GPU has finished
